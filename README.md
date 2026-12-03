@@ -28,7 +28,7 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | UI: screenshot preview, streaming trace, verification, undo, export/import | Verified manually (local mode, mock planner) | Smoke test |
 | **MIT Parley runtime model** | **Verified live** (2026-12-03): `https://parley.api.mit.edu/v1`, `gpt-5.4-mini`, OpenAI style, native tool calls. A real run on fixture A (unit prices + sort) ended `verified`. The Anthropic style returns 404 on Parley. | `scripts/parley-smoke.ts --probe`, `scripts/debug-run.ts` |
 | **Single-server mode** (`APP_MODE=server`: one always-on container with in-process Chromium; no Browserbase or Redis needed) | Verified locally (`next start` with server settings). The Docker image itself is not built yet (no Docker on the dev machine). | Curl smoke test; capacity and sweeper browser test |
-| **Azure Container Apps deploy** (free via Azure for Students) | Infrastructure created. The first deploy runs via GitHub Actions on push to `main`. | `.github/workflows/deploy-azure.yml`, [Deployment](#deployment) |
+| **Azure Container Apps deploy** (free via Azure for Students) | **Verified live** (2026-12-03): auto-deploy from `main`; real Parley runs on a fixture and on bbc.com ended `verified` at the public URL | `.github/workflows/deploy-azure.yml`, [Deployment](#deployment) |
 | **Browserbase remote browser** (optional, paid) | **Implemented, not verified.** No credentials. | Code only (`lib/browser/browserbase.ts`) |
 | **Upstash Redis store** (needed only for multi-instance/Vercel) | **Implemented, not verified.** | Code only (`lib/store/redis.ts`) |
 | End-to-end eval with a real LLM | **Not run yet** (Parley now works). | See [Evaluation](#evaluation) |
@@ -54,7 +54,20 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | Interactive live browser | **Not implemented.** This is the top priority; spec below. |
 | Real-model evals | **Not run.** The blind set (`fixtures/blind`, B01–B08) has never been run or tuned against. |
 
-**Deploy status:** the first GitHub Actions deploy was in progress at handoff time. Check `gh run list -R wu-warren/webpage-manipulation-agent` and `curl <url>/api/health`. The health check should show `"ok":true` and an empty `missingConfig`.
+**Deploy status (verified 2026-12-03, commit `50e511c`):**
+
+- The GitHub Actions deploy succeeded (test, then deploy).
+- `/api/health` returned `{"ok":true,"mode":"server","missingConfig":[]}`.
+
+Fresh headless browser against the public URL:
+
+| Check | Result |
+|---|---|
+| Fixture A, "Add unit prices per oz and sort by best value" | `verified` in 11.9 s with real Parley; undo worked |
+| bbc.com/news, "Remove the ads, popups and sticky banners" | `verified` in 15.8 s (6 elements hidden) |
+| `https://169.254.169.254/...` | Refused ("IP-address URLs are not allowed") |
+
+To re-check, run `gh run list -R wu-warren/webpage-manipulation-agent` and `curl <url>/api/health`.
 
 ### Rules that matter most here
 
@@ -98,7 +111,8 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 3. **Red-team report** for the hackathon red-team day. Use `evals/REPORT.md` (template plus reproduction guide) and the security tests. Test against the deployed URL too.
 4. **Demo video script** (under 2 minutes). See [Demo walkthrough](#demo-walkthrough-under-2-minutes).
 5. **During grading:** `az containerapp update -g webpage-agent-rg -n webpage-agent --min-replicas 1` avoids cold starts, at the cost of extra credit. Set it back to 0 afterwards.
-6. **Housekeeping:** GitHub warns that `actions/checkout@v4`, `setup-node@v4` and `azure/login@v2` run on deprecated Node 20. Bump them when newer majors exist.
+6. **Honest summaries:** the model's final summary says "Ignored instructions embedded in the page" even on pages with none (seen on bbc.com). It probably echoes the system prompt. Make the prompt say to mention ignored page instructions only when some were actually found, and add an eval check.
+7. **Housekeeping:** GitHub warns that `actions/checkout@v4`, `setup-node@v4` and `azure/login@v2` run on deprecated Node 20. Bump them when newer majors exist.
 
 ### Infrastructure gotchas (already solved; don't relearn them)
 

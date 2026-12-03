@@ -1,6 +1,7 @@
 # Change history
 
 ## 2026-12-03
+* **Verify**: first Azure deploy via GitHub Actions succeeded; public URL healthy. Real Parley runs verified on fixture A (11.9 s) and bbc.com (15.8 s); the metadata IP URL was refused. The OIDC subject needed GitHub's new ID-based format.
 * **Decision**: HF now requires PRO for any Docker Space (personal accounts too), so hosting moved to Azure Container Apps on Azure for Students ($100, no card). GitHub Actions builds the image (ACR Tasks are blocked on student subscriptions) and deploys via OIDC. The environment must be WorkloadProfiles mode, because Express lacks managed identity. The HF workflow was removed.
 * **Decision**: HF org-owned Docker Spaces need a paid plan, so the Space is on a personal account (wuwarren). Teammates deploy by pushing to GitHub `main`; a GitHub Action uploads HEAD to the Space (`scripts/deploy-hf-space.sh`).
 * **Verify**: Parley live: https://parley.api.mit.edu/v1, gpt-5.4-mini, OpenAI chat/completions with native tools (anthropic style 404s).
