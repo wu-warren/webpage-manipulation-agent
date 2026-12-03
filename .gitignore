@@ -1,0 +1,53 @@
+# Dependencies
+node_modules/
+
+# Next.js / build output
+.next/
+out/
+build/
+next-env.d.ts
+*.tsbuildinfo
+.turbo/
+.vercel/
+
+# Generated at build time by `npm run generate` (rebuilt on dev/build/test/eval)
+lib/runtime/page-runtime.generated.ts
+lib/fixtures/fixtures.generated.ts
+lib/okf/recipes.generated.ts
+
+# Secrets and local environment — only the blank template is tracked
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Test, coverage and browser artifacts
+coverage/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# Local-only eval runs (shared evidence runs in evals/results/*.json stay tracked)
+evals/results/*.local.json
+
+# Downloaded OKF bundles and other ad-hoc exports
+*.zip
+
+# Logs
+*.log
+npm-debug.log*
+logs/
+
+# Personal tool / editor / OS files
+.claude/settings.local.json
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Course assignment handout (course material; not ours to publish)
+HODL-Hackathon-updated.pdf

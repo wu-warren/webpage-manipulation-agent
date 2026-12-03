@@ -1,0 +1,994 @@
+/*
+ * In-page runtime. This is FIXED, REVIEWED code bundled at build time (scripts/build-runtime.ts)
+ * into a string and injected with page.evaluate. The model never authors code; it only supplies
+ * validated JSON arguments that are passed to the dispatcher below as data.
+ *
+ * State (element refs, groups, undo journal) lives in a closure reachable only through a
+ * non-enumerable, non-writable property whose name is a per-session secret nonce.
+ * Hostile page scripts can still tamper with DOM prototypes; see knowledge/security/threat-model.md.
+ */
+
+type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
+
+type Patch =
+  | { kind: "style"; el: HTMLElement; prop: string; prev: string; prevPrio: string; next: string; nextPrio: string; hadStyleAttr: boolean }
+  | { kind: "attr"; el: Element; name: string; prev: string | null; next: string | null }
+  | { kind: "insert"; node: Element }
+  | { kind: "order"; parent: Element; prev: Node[]; next: Node[] };
+
+interface Step {
+  id: string;
+  txId: string;
+  tool: string;
+  patches: Patch[];
+  status: "applied" | "undone";
+}
+
+interface Group {
+  parent: Element;
+  items: Element[];
+  originalOrder: Element[];
+  links: string[];
+}
+
+class ToolError extends Error {
+  code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+const GEN_ATTR = "data-wma-generated";
+const HIDDEN_ATTR = "data-wma-hidden";
+const MAX_WALK = 6000;
+const TEXT_CAP = 500;
+
+const PRICE_RE = /(?:[$€£¥]\s?\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s?(?:USD|EUR|GBP|€)\b)/;
+const QTY_RE =
+  /\d+(?:\.\d+)?\s*(?:fl\.?\s?oz|oz|ounces?|lbs?|pounds?|kg|g|grams?|mg|ml|mL|l|L|liters?|litres?|gal|gallons?|qt|quarts?|pt|pints?|ct|count|pcs|pieces|pack|pk|each|rolls|pods|bags|tablets|capsules)\b/i;
+const CODE_RE = /\b(?:[A-Z]{2,5}\s?-?\d{1,4}[A-Z]?|\d{1,2}\.\d{2,4}[A-Z]?)\b/;
+const DISTRACTION_TOKENS = new Set([
+  "ad", "ads", "advert", "advertisement", "banner", "promo", "promotion", "popup", "modal", "cookie", "cookies",
+  "newsletter", "subscribe", "subscription", "sponsor", "sponsored", "overlay", "social", "share", "related",
+  "recommended", "recommendations", "outbrain", "taboola", "paywall-teaser", "signup", "toast",
+]);
+
+function install(key: string): boolean {
+  const w = window as unknown as Record<string, unknown>;
+  if (Object.prototype.hasOwnProperty.call(w, key)) return false;
+
+  const generation = Math.random().toString(36).slice(2, 8);
+  let refCounter = 0;
+  let groupCounter = 0;
+  let stepCounter = 0;
+  const refs = new Map<string, Element>();
+  const elToRef = new WeakMap<Element, string>();
+  const originalFp = new WeakMap<Element, string>();
+  const groups = new Map<string, Group>();
+  const steps: Step[] = [];
+  let externalMutations = 0;
+  const observer = new MutationObserver((records) => {
+    externalMutations += records.length;
+  });
+  observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+
+  // ---------- helpers ----------
+  function clean(s: string | null | undefined, cap = TEXT_CAP): string {
+    if (!s) return "";
+    const t = s.replace(/[\u0000-\u0008\u000B-\u001F\u007F​-‏‪-‮⁠-⁤]/g, "").replace(/\s+/g, " ").trim();
+    return t.length > cap ? t.slice(0, cap) + "…" : t;
+  }
+  function isGenerated(el: Element | null): boolean {
+    return !!el && !!el.closest(`[${GEN_ATTR}]`);
+  }
+  function sourceText(el: Element): string {
+    // text content excluding agent-generated nodes
+    let out = "";
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let n: Node | null;
+    while ((n = walker.nextNode())) {
+      const p = n.parentElement;
+      if (p && isGenerated(p)) continue;
+      if (p && (p.tagName === "SCRIPT" || p.tagName === "STYLE" || p.tagName === "NOSCRIPT")) continue;
+      out += n.nodeValue || "";
+    }
+    return out.replace(/\s+/g, " ").trim();
+  }
+  function visibleText(el: Element, cap = TEXT_CAP): string {
+    const t = (el as HTMLElement).innerText;
+    if (typeof t !== "string") return clean(sourceText(el), cap);
+    if (!el.querySelector(`[${GEN_ATTR}]`)) return clean(t, cap);
+    const clone = el.cloneNode(true) as Element;
+    clone.querySelectorAll(`[${GEN_ATTR}]`).forEach((g) => g.remove());
+    return clean(clone.textContent, cap);
+  }
+  function fnv(s: string): string {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h.toString(16).padStart(8, "0");
+  }
+  function fingerprint(el: Element): string {
+    const links = Array.from(el.querySelectorAll("a[href]"))
+      .filter((a) => !isGenerated(a))
+      .map((a) => a.getAttribute("href"))
+      .join("|");
+    return fnv(sourceText(el) + "#" + links);
+  }
+  function isVisible(el: Element): boolean {
+    if (!el.isConnected) return false;
+    const he = el as HTMLElement;
+    if (typeof he.checkVisibility === "function") {
+      if (!he.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+  function refusable(el: Element): string | null {
+    const tag = el.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "OPTION") return "form_input";
+    if (tag === "IFRAME" || tag === "FRAME" || tag === "OBJECT" || tag === "EMBED") return "embedded_frame";
+    if (tag === "SCRIPT" || tag === "STYLE" || tag === "HEAD" || tag === "META" || tag === "LINK") return "non_content";
+    return null;
+  }
+  function refFor(el: Element): string | null {
+    if (refusable(el)) return null;
+    const existing = elToRef.get(el);
+    if (existing && refs.get(existing) === el) return existing;
+    const ref = `e_${generation}_${++refCounter}`;
+    refs.set(ref, el);
+    elToRef.set(el, ref);
+    if (!originalFp.has(el)) originalFp.set(el, fingerprint(el));
+    return ref;
+  }
+  function resolve(ref: unknown): Element {
+    if (typeof ref !== "string" || !/^e_[a-z0-9]+_\d+$/.test(ref)) throw new ToolError("invalid_ref", "Malformed element ref");
+    const gen = ref.split("_")[1];
+    if (gen !== generation) throw new ToolError("stale_ref", `Ref ${ref} belongs to an older document; re-inspect the page`);
+    const el = refs.get(ref);
+    if (!el) throw new ToolError("unknown_ref", `Unknown ref ${ref}`);
+    if (!el.isConnected) throw new ToolError("stale_ref", `Element ${ref} is no longer in the document; re-inspect`);
+    return el;
+  }
+  function resolveGroup(ref: unknown): Group {
+    if (typeof ref !== "string" || !/^g_[a-z0-9]+_\d+$/.test(ref)) throw new ToolError("invalid_ref", "Malformed group ref");
+    if (ref.split("_")[1] !== generation) throw new ToolError("stale_ref", "Group ref from older document; re-inspect");
+    const g = groups.get(ref);
+    if (!g) throw new ToolError("unknown_ref", `Unknown group ${ref}`);
+    if (!g.parent.isConnected || g.items.some((i) => !i.isConnected || i.parentElement !== g.parent)) {
+      throw new ToolError("stale_ref", "Group changed since discovery (page re-rendered?); call find_repeated_groups again");
+    }
+    return g;
+  }
+  function roleOf(el: Element): string {
+    const explicit = el.getAttribute("role");
+    if (explicit) return explicit.split(" ")[0]!;
+    const tag = el.tagName.toLowerCase();
+    const map: Record<string, string> = {
+      a: "link", button: "button", nav: "navigation", main: "main", header: "banner", footer: "contentinfo",
+      aside: "complementary", article: "article", section: "region", form: "form", table: "table", ul: "list",
+      ol: "list", li: "listitem", img: "img", dialog: "dialog", h1: "heading", h2: "heading", h3: "heading",
+      h4: "heading", h5: "heading", h6: "heading",
+    };
+    return map[tag] || "generic";
+  }
+  function rect(el: Element) {
+    const r = el.getBoundingClientRect();
+    return { x: Math.round(r.x + scrollX), y: Math.round(r.y + scrollY), w: Math.round(r.width), h: Math.round(r.height) };
+  }
+  function shortDesc(el: Element): string {
+    const id = el.id ? `#${clean(el.id, 40)}` : "";
+    const cls = Array.from(el.classList).slice(0, 3).map((c) => "." + clean(c, 30)).join("");
+    return el.tagName.toLowerCase() + id + cls;
+  }
+  function describe(el: Element, cap = 160) {
+    return {
+      ref: refFor(el),
+      tag: el.tagName.toLowerCase(),
+      role: roleOf(el),
+      desc: shortDesc(el),
+      text: visibleText(el, cap),
+      visible: isVisible(el),
+      rect: rect(el),
+    };
+  }
+  function walk(root: Element, cb: (el: Element) => boolean | void): boolean {
+    let count = 0;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    let n: Node | null = walker.currentNode;
+    while (n) {
+      const el = n as Element;
+      if (++count > MAX_WALK) return true;
+      if (!isGenerated(el) && cb(el) === false) return false;
+      n = walker.nextNode();
+    }
+    return false;
+  }
+  function tokens(el: Element): string[] {
+    const raw = [el.id, el.getAttribute("class") || "", el.getAttribute("aria-label") || "", el.getAttribute("data-testid") || ""].join(" ");
+    return raw.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  }
+  function mainContent(): Element | null {
+    const cands = Array.from(document.querySelectorAll("main, [role=main], article")).filter(isVisible);
+    if (cands.length) {
+      cands.sort((a, b) => sourceText(b).length - sourceText(a).length);
+      return cands[0]!;
+    }
+    // Fallback for pages without landmarks: the element directly containing the most paragraph text.
+    const score = new Map<Element, number>();
+    document.querySelectorAll("p").forEach((p) => {
+      if (!isVisible(p) || isGenerated(p)) return;
+      const parent = p.parentElement;
+      if (parent && parent !== document.body) score.set(parent, (score.get(parent) || 0) + sourceText(p).length);
+    });
+    let best: Element | null = null;
+    let bestScore = 200; // require a meaningful amount of prose
+    for (const [el, sc] of score) if (sc > bestScore) { best = el; bestScore = sc; }
+    return best;
+  }
+  function bodyTextLen(): number {
+    return Math.max(1, sourceText(document.body).length);
+  }
+  function protection(el: Element): { level: "hard" | "soft"; reason: string } | null {
+    if (el === document.body || el === document.documentElement) return { level: "hard", reason: "page root" };
+    const main = mainContent();
+    if (main && (el === main || el.contains(main))) return { level: "hard", reason: "contains main content" };
+    if (sourceText(el).length / bodyTextLen() > 0.5) return { level: "hard", reason: "contains most of the page text" };
+    if (el.matches("nav, [role=navigation]") || el.querySelector("nav, [role=navigation]")) return { level: "soft", reason: "navigation" };
+    const pos = getComputedStyle(el).position;
+    const overlay = pos === "fixed" || pos === "sticky" || el.matches("dialog, [role=dialog], [role=alertdialog]");
+    // Overlays (cookie/newsletter popups) may contain inputs; hiding them submits nothing, so allow it.
+    if (!overlay && (el.matches("form, button, input, select, textarea") || el.querySelector("form, input, select, textarea")))
+      return { level: "soft", reason: "form controls" };
+    if (el.matches("h1") || el.querySelector("h1")) return { level: "soft", reason: "page heading" };
+    return null;
+  }
+
+  // ---------- journal ----------
+  function newStep(txId: unknown, tool: string): Step {
+    if (typeof txId !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(txId)) throw new ToolError("invalid_args", "bad txId");
+    const s: Step = { id: `s_${generation}_${++stepCounter}`, txId, tool, patches: [], status: "applied" };
+    return s;
+  }
+  function setStyle(step: Step, el: HTMLElement, prop: string, value: string, prio: string) {
+    const prev = el.style.getPropertyValue(prop);
+    const prevPrio = el.style.getPropertyPriority(prop);
+    const hadStyleAttr = el.hasAttribute("style");
+    el.style.setProperty(prop, value, prio);
+    step.patches.push({ kind: "style", el, prop, prev, prevPrio, next: el.style.getPropertyValue(prop), nextPrio: prio, hadStyleAttr });
+  }
+  function setAttr(step: Step, el: Element, name: string, value: string | null) {
+    const prev = el.getAttribute(name);
+    if (value === null) el.removeAttribute(name);
+    else el.setAttribute(name, value);
+    step.patches.push({ kind: "attr", el, name, prev, next: value });
+  }
+  function insert(step: Step, node: Element, ref: Element, where: InsertPosition) {
+    ref.insertAdjacentElement(where, node);
+    step.patches.push({ kind: "insert", node });
+  }
+  function revertPatch(p: Patch): string | null {
+    switch (p.kind) {
+      case "style": {
+        if (!p.el.isConnected) return "element detached";
+        const cur = p.el.style.getPropertyValue(p.prop);
+        const conflict = cur !== p.next ? `style ${p.prop} changed externally` : null;
+        if (p.prev) p.el.style.setProperty(p.prop, p.prev, p.prevPrio);
+        else p.el.style.removeProperty(p.prop);
+        if (!p.hadStyleAttr && p.el.getAttribute("style") === "") p.el.removeAttribute("style");
+        return conflict;
+      }
+      case "attr": {
+        if (!p.el.isConnected) return "element detached";
+        if (p.prev === null) p.el.removeAttribute(p.name);
+        else p.el.setAttribute(p.name, p.prev);
+        return null;
+      }
+      case "insert": {
+        p.node.remove();
+        return null;
+      }
+      case "order": {
+        if (!p.parent.isConnected) return "parent detached";
+        const cur = Array.from(p.parent.childNodes);
+        const same = cur.length === p.next.length && cur.every((n, i) => n === p.next[i]);
+        if (!same) {
+          // only restore if the set of nodes is unchanged; otherwise refuse to fight the page
+          const setCur = new Set<Node>(cur);
+          if (cur.length !== p.prev.length || !p.prev.every((n) => setCur.has(n))) return "children changed externally; order not restored";
+        }
+        for (const n of p.prev) p.parent.appendChild(n);
+        return same ? null : "children reordered externally before undo";
+      }
+    }
+  }
+  function undoStep(step: Step): string[] {
+    const conflicts: string[] = [];
+    for (let i = step.patches.length - 1; i >= 0; i--) {
+      const c = revertPatch(step.patches[i]!);
+      if (c) conflicts.push(c);
+    }
+    step.status = "undone";
+    return conflicts;
+  }
+  function commit(step: Step) {
+    steps.push(step);
+    if (steps.length > 200) steps.shift();
+  }
+  function withMutation<T>(fn: () => T): T {
+    externalMutations += observer.takeRecords().length;
+    try {
+      return fn();
+    } finally {
+      observer.takeRecords(); // discard our own mutations
+    }
+  }
+
+  // ---------- groups ----------
+  function sig(el: Element): string {
+    const cls = Array.from(el.classList)
+      .filter((c) => !/\d{2,}/.test(c) && !/^(active|selected|odd|even|first|last|hidden|show)$/i.test(c))
+      .sort()
+      .slice(0, 3);
+    return el.tagName + "." + cls.join(".");
+  }
+  function features(el: Element) {
+    const t = sourceText(el);
+    return {
+      price: PRICE_RE.test(t),
+      quantity: QTY_RE.test(t),
+      link: !!el.querySelector("a[href]") || el.matches("a[href]"),
+      heading: !!el.querySelector("h1,h2,h3,h4,h5,h6,[class*=title],[class*=name]"),
+      image: !!el.querySelector("img"),
+      code: CODE_RE.test(t),
+    };
+  }
+  function findGroups(root: Element, limit: number) {
+    const found: { parent: Element; items: Element[]; score: number; sig: string }[] = [];
+    walk(root, (el) => {
+      if (el.children.length < 3) return;
+      const buckets = new Map<string, Element[]>();
+      for (const c of Array.from(el.children)) {
+        if (isGenerated(c) || refusable(c)) continue;
+        if (!isVisible(c) && !c.hasAttribute(HIDDEN_ATTR)) continue;
+        const s = sig(c);
+        const arr = buckets.get(s) || [];
+        arr.push(c);
+        buckets.set(s, arr);
+      }
+      for (const [s, items] of buckets) {
+        if (items.length < 3) continue;
+        const avgLen = items.reduce((a, i) => a + sourceText(i).length, 0) / items.length;
+        if (avgLen < 8) continue;
+        const f = items.map(features);
+        const cov = (k: keyof ReturnType<typeof features>) => f.filter((x) => x[k]).length / items.length;
+        const richness = cov("price") + cov("link") + cov("heading") + cov("quantity") + cov("code") + Math.min(1, avgLen / 80);
+        found.push({ parent: el, items, score: items.length * (0.5 + richness), sig: s });
+      }
+    });
+    found.sort((a, b) => b.score - a.score);
+    return found.slice(0, limit).map((g) => {
+      let gref = "";
+      for (const [k, v] of groups) if (v.parent === g.parent && v.items.length === g.items.length && v.items.every((x, i) => x === g.items[i])) gref = k;
+      if (!gref) {
+        gref = `g_${generation}_${++groupCounter}`;
+        groups.set(gref, {
+          parent: g.parent,
+          items: g.items,
+          originalOrder: g.items.slice(),
+          links: g.items.map((i) => Array.from(i.querySelectorAll("a[href]")).map((a) => a.getAttribute("href")).join("|")),
+        });
+      }
+      const f = g.items.map(features);
+      const cov = (k: keyof ReturnType<typeof features>) => Math.round((f.filter((x) => x[k]).length / g.items.length) * 100) / 100;
+      const elementChildren = Array.from(g.parent.children).filter((c) => !isGenerated(c));
+      return {
+        groupRef: gref,
+        parentRef: refFor(g.parent),
+        parent: shortDesc(g.parent),
+        itemCount: g.items.length,
+        itemSignature: g.sig.toLowerCase(),
+        contiguous: elementChildren.length === g.items.length,
+        coverage: { price: cov("price"), quantity: cov("quantity"), link: cov("link"), heading: cov("heading"), image: cov("image"), code: cov("code") },
+        itemRefs: g.items.slice(0, 100).map((i) => refFor(i)),
+        samples: g.items.slice(0, 3).map((i) => visibleText(i, 160)),
+        score: Math.round(g.score * 10) / 10,
+      };
+    });
+  }
+
+  // ---------- extraction ----------
+  function smallestMatching(item: Element, re: RegExp, prefer: RegExp, avoid: RegExp | null): Element[] {
+    const out: Element[] = [];
+    walk(item, (el) => {
+      const t = sourceText(el);
+      if (!re.test(t)) return;
+      const childHas = Array.from(el.children).some((c) => !isGenerated(c) && re.test(sourceText(c)));
+      if (!childHas) out.push(el);
+    });
+    out.sort((a, b) => {
+      const pa = prefer.test(tokens(a).join(" ")) ? 0 : 1;
+      const pb = prefer.test(tokens(b).join(" ")) ? 0 : 1;
+      return pa - pb;
+    });
+    return avoid ? out.filter((el) => !avoid.test(tokens(el).join(" "))) : out;
+  }
+  function struck(el: Element): boolean {
+    return !!el.closest("del, s, strike, [class*=was], [class*=old-price], [class*=original], [class*=strike], [class*=compare]");
+  }
+  function extractField(item: Element, kind: string, hint: string): { value: string | null; source: string | null; warning?: string } {
+    const hintRe = hint ? new RegExp(hint.replace(/[^a-z0-9 ]/gi, "").trim().split(/\s+/).join("|") || "^$", "i") : null;
+    if (kind === "title") {
+      const h = item.querySelector("h1,h2,h3,h4,h5,h6") || item.querySelector("[class*=title],[class*=name],[itemprop=name]") || item.querySelector("a[href]") || item.querySelector("strong,b");
+      const v = h ? visibleText(h, 200) : null;
+      return { value: v || null, source: h ? shortDesc(h) : null };
+    }
+    if (kind === "link") {
+      const a = (item.matches("a[href]") ? item : item.querySelector("h1 a[href],h2 a[href],h3 a[href],h4 a[href],a[href]")) as HTMLAnchorElement | null;
+      if (!a) return { value: null, source: null };
+      let href: string;
+      try {
+        href = new URL(a.getAttribute("href") || "", document.baseURI).href;
+      } catch {
+        return { value: null, source: null, warning: "unparseable link" };
+      }
+      if (!/^https?:/i.test(href)) return { value: null, source: shortDesc(a), warning: "non-http link omitted" };
+      return { value: href, source: shortDesc(a) };
+    }
+    if (kind === "price") {
+      // Text-node level so "<s>$15.99</s> $13.49" yields the live price only.
+      const hits: { el: Element; text: string; struck: boolean }[] = [];
+      const tw = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
+      let n: Node | null;
+      const globalRe = new RegExp(PRICE_RE.source, "g");
+      while ((n = tw.nextNode())) {
+        const p = n.parentElement;
+        if (!p || isGenerated(p) || /^(SCRIPT|STYLE)$/.test(p.tagName)) continue;
+        // ignore text hidden by the page (hidden-text injection), unless the whole item is hidden by us
+        if (!isVisible(p) && !item.hasAttribute(HIDDEN_ATTR)) continue;
+        const v = n.nodeValue || "";
+        for (const m of v.matchAll(globalRe)) {
+          const after = v.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 12);
+          if (/^\s*(\/|per\b)/i.test(after)) continue; // already a unit price, e.g. "$0.50/oz"
+          if (/unit|per-|psu/.test(tokens(p).join(" "))) continue;
+          hits.push({ el: p, text: m[0].replace(/\s+/g, ""), struck: struck(p) });
+        }
+      }
+      const live = hits.filter((h) => !h.struck);
+      const texts = Array.from(new Set(live.map((h) => h.text)));
+      if (texts.length === 0) return { value: null, source: null, warning: hits.length ? "only struck-through prices found" : undefined };
+      if (texts.length > 1) {
+        const preferred = live.filter((h) => /price|cost|amount/.test(tokens(h.el).join(" ")));
+        const ptexts = Array.from(new Set(preferred.map((h) => h.text)));
+        if (ptexts.length === 1) return { value: ptexts[0]!, source: shortDesc(preferred[0]!.el), warning: "multiple prices; used element marked as price" };
+        return { value: null, source: null, warning: `ambiguous: ${texts.length} different prices (${texts.slice(0, 3).join(", ")})` };
+      }
+      const strikeNote = hits.length > live.length ? "struck-through price ignored" : undefined;
+      return { value: texts[0]!, source: shortDesc(live[0]!.el), warning: strikeNote };
+    }
+    if (kind === "quantity") {
+      const prefer = /size|weight|qty|quantity|volume|amount|unit|count|pack/;
+      const cands = smallestMatching(item, QTY_RE, prefer, null).filter((e) => !PRICE_RE.test(sourceText(e)) || !/\/|per/i.test(sourceText(e)));
+      const shown = cands.filter((e) => isVisible(e) || item.hasAttribute(HIDDEN_ATTR));
+      const preferred = shown.find((e) => prefer.test(tokens(e).join(" "))) || shown[0];
+      if (!preferred) return { value: null, source: null };
+      return { value: clean(sourceText(preferred), 120), source: shortDesc(preferred) };
+    }
+    if (kind === "code") {
+      const pref = item.querySelector("[class*=code],[class*=number],[class*=course-id]");
+      const src = pref || item;
+      const m = sourceText(src).match(CODE_RE);
+      return { value: m ? m[0] : null, source: m ? shortDesc(src) : null };
+    }
+    // text / number with semantic hint
+    if (hintRe) {
+      // 1. element whose class/aria/itemprop matches hint
+      let target: Element | null = null;
+      walk(item, (el) => {
+        if (el === item) return;
+        const attrs = tokens(el).join(" ") + " " + (el.getAttribute("itemprop") || "");
+        if (hintRe.test(attrs)) {
+          target = el;
+          return false;
+        }
+      });
+      let value: string | null = null;
+      if (target) value = visibleText(target, 200);
+      // 2. label: value patterns (dt/dd, th/td, "Label: value")
+      if (!value) {
+        walk(item, (el) => {
+          if (el === item) return;
+          const own = Array.from(el.childNodes).filter((n) => n.nodeType === 3).map((n) => n.nodeValue).join(" ");
+          const txt = clean(sourceText(el), 300);
+          if (/^(DT|TH|LABEL|STRONG|B|SPAN|DIV|P|LI)$/.test(el.tagName) && hintRe.test(txt) && txt.length < 200) {
+            const m = txt.match(new RegExp(`(?:${hintRe.source})\\s*[:\\-–]\\s*(.+)$`, "i"));
+            if (m && m[1]) {
+              // stop at separators (·, |, •, ;) or the next "Label:" so "Units: 6 · Schedule: TR" yields "6"
+              value = clean(m[1].split(/\s*[·|•;]\s*|\s+(?=[A-Z][A-Za-z]{1,20}(?:\s[A-Za-z]{1,12})?:\s)/)[0], 200);
+              return false;
+            }
+            const sib = el.nextElementSibling;
+            if (sib && own.trim().length <= 40 && hintRe.test(clean(el.textContent, 60))) {
+              value = visibleText(sib, 200);
+              return false;
+            }
+          }
+        });
+      }
+      if (value && kind === "number") {
+        const m = value.match(/-?\d+(?:\.\d+)?/);
+        return { value: m ? m[0] : null, source: "hint:" + hint };
+      }
+      return { value: value || null, source: value ? "hint:" + hint : null };
+    }
+    return { value: visibleText(item, 300) || null, source: "item text" };
+  }
+
+  // ---------- styles ----------
+  function parseColor(s: string): [number, number, number, number] | null {
+    const m = s.match(/rgba?\(([^)]+)\)/);
+    if (!m) return null;
+    const p = m[1]!.split(/[ ,/]+/).filter(Boolean).map(Number);
+    return [p[0] ?? 0, p[1] ?? 0, p[2] ?? 0, p[3] === undefined ? 1 : p[3]];
+  }
+  function lum([r, g, b]: number[]): number {
+    const f = (c: number) => {
+      const x = c / 255;
+      return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * f(r!) + 0.7152 * f(g!) + 0.0722 * f(b!);
+  }
+  function effectiveBg(el: Element): number[] {
+    let cur: Element | null = el;
+    while (cur) {
+      const c = parseColor(getComputedStyle(cur).backgroundColor);
+      if (c && c[3] > 0.5) return c;
+      cur = cur.parentElement;
+    }
+    return [255, 255, 255, 1];
+  }
+  function contrast(el: Element): number {
+    const fg = parseColor(getComputedStyle(el).color) || [0, 0, 0, 1];
+    const bg = effectiveBg(el);
+    const a = lum(fg),
+      b = lum(bg);
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  }
+  const STYLE_ALLOW = new Set([
+    "color", "background-color", "font-size", "font-family", "font-weight", "line-height", "letter-spacing", "word-spacing",
+    "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "padding", "padding-top", "padding-bottom",
+    "padding-left", "padding-right", "max-width", "text-align", "border-radius", "font-style", "text-decoration",
+  ]);
+  const COMPUTED_ALLOW = ["display", "visibility", "position", "color", "background-color", "font-size", "font-family", "font-weight", "line-height", "max-width", "margin", "padding", "text-align", "opacity", "z-index"];
+
+  // ---------- tools ----------
+  const tools: Record<string, (a: Record<string, any>) => Json> = {
+    ping: () => ({ generation, url: location.origin + location.pathname, externalMutations }),
+
+    inspect_page: (a) => {
+      const limit = Math.min(Number(a.limit) || 40, 80);
+      const landmarks: Json[] = [];
+      document.querySelectorAll("header, nav, main, article, aside, footer, dialog, [role=banner], [role=navigation], [role=main], [role=complementary], [role=contentinfo], [role=dialog], [role=alertdialog]").forEach((el) => {
+        if (landmarks.length < limit && isVisible(el) && !isGenerated(el)) landmarks.push({ ...describe(el, 120), textLength: sourceText(el).length });
+      });
+      const headings: Json[] = [];
+      document.querySelectorAll("h1, h2, h3, h4").forEach((el) => {
+        if (headings.length < limit && isVisible(el) && !isGenerated(el)) headings.push({ ref: refFor(el), level: Number(el.tagName[1]), text: visibleText(el, 140) });
+      });
+      const distractions: Json[] = [];
+      let truncated = walk(document.body, (el) => {
+        if (distractions.length >= limit) return false;
+        if (!isVisible(el) || el === document.body) return;
+        const cs = getComputedStyle(el);
+        const reasons: string[] = [];
+        if (cs.position === "fixed" || cs.position === "sticky") reasons.push(cs.position);
+        const role = el.getAttribute("role");
+        if (role === "dialog" || role === "alertdialog" || el.tagName === "DIALOG") reasons.push("dialog");
+        const tk = tokens(el).filter((t) => DISTRACTION_TOKENS.has(t));
+        if (tk.length) reasons.push("named:" + tk.slice(0, 3).join(","));
+        if (el.tagName === "IFRAME") reasons.push("iframe");
+        if (reasons.length && !(el.parentElement && distractions.some((d) => refs.get((d as any).ref) && refs.get((d as any).ref)!.contains(el)))) {
+          distractions.push({ ...describe(el, 100), reasons });
+        }
+      });
+      let iframes = 0, shadowRoots = 0, nodes = 0, forms = 0;
+      truncated = walk(document.documentElement, (el) => {
+        nodes++;
+        if (el.tagName === "IFRAME") iframes++;
+        if (el.shadowRoot) shadowRoots++;
+        if (el.tagName === "FORM") forms++;
+      }) || truncated;
+      const main = mainContent();
+      return {
+        title: clean(document.title, 200),
+        url: location.origin + location.pathname,
+        viewport: { w: innerWidth, h: innerHeight, scrollHeight: document.documentElement.scrollHeight },
+        mainContent: main ? { ...describe(main, 200), textLength: sourceText(main).length } : null,
+        landmarks,
+        headings,
+        distractionCandidates: distractions,
+        repeatedGroups: findGroups(document.body, 5).map((g) => ({ groupRef: g.groupRef, parent: g.parent, itemCount: g.itemCount, coverage: g.coverage, sample: g.samples[0] ?? null })),
+        stats: { nodes, iframes, shadowRoots, forms, unsupported: [iframes ? "iframes not inspected" : null, shadowRoots ? "shadow DOM not inspected" : null].filter(Boolean) },
+        truncated,
+      } as Json;
+    },
+
+    find_elements: (a) => {
+      const q = String(a.query || "").toLowerCase().trim().slice(0, 120);
+      const limit = Math.min(Number(a.limit) || 10, 30);
+      const root = a.within ? resolve(a.within) : document.body;
+      const wantRole = a.role ? String(a.role).toLowerCase() : null;
+      const qTokens = q.split(/[^a-z0-9$€£.]+/).filter((t) => t.length > 1);
+      const results: { el: Element; score: number; evidence: string }[] = [];
+      const truncated = walk(root, (el) => {
+        if (refusable(el) || !isVisible(el)) return;
+        if (wantRole && roleOf(el) !== wantRole && el.tagName.toLowerCase() !== wantRole) return;
+        const tk = tokens(el);
+        const attrHits = qTokens.filter((t) => tk.some((x) => x === t || (t.length > 3 && x.includes(t))));
+        const text = sourceText(el).toLowerCase();
+        let score = 0;
+        let evidence = "";
+        if (q && text.includes(q)) {
+          const childHas = Array.from(el.children).some((c) => sourceText(c).toLowerCase().includes(q));
+          if (!childHas) {
+            score += 10 + Math.max(0, 5 - text.length / 200);
+            evidence = "text contains query";
+          }
+        }
+        if (attrHits.length) {
+          score += 4 * attrHits.length;
+          evidence += (evidence ? "; " : "") + "attributes match: " + attrHits.join(",");
+        }
+        if (!q && wantRole) {
+          score = 1;
+          evidence = "role match";
+        }
+        if (score > 0) results.push({ el, score, evidence });
+      });
+      results.sort((x, y) => y.score - x.score);
+      // drop elements nested inside a higher-ranked attribute match to reduce duplicates
+      const out: Json[] = [];
+      const chosen: Element[] = [];
+      for (const r of results) {
+        if (out.length >= limit) break;
+        if (chosen.some((c) => c.contains(r.el) && c !== r.el)) continue;
+        chosen.push(r.el);
+        const p = r.el.parentElement;
+        out.push({ ...describe(r.el), parent: p ? shortDesc(p) : null, evidence: r.evidence, protectedReason: protection(r.el)?.reason ?? null });
+      }
+      return { matches: out, totalMatches: results.length, truncated };
+    },
+
+    inspect_element: (a) => {
+      const el = resolve(a.ref);
+      const cs = getComputedStyle(el);
+      const style: Record<string, string> = {};
+      for (const p of COMPUTED_ALLOW) style[p] = cs.getPropertyValue(p).slice(0, 80);
+      const attrs: Record<string, string> = {};
+      for (const n of ["id", "class", "role", "aria-label", "alt", "title", "itemprop", "lang"]) {
+        const v = el.getAttribute(n);
+        if (v) attrs[n] = clean(v, 120);
+      }
+      if (el.tagName === "A") {
+        const href = (el as HTMLAnchorElement).href;
+        if (/^https?:/.test(href)) attrs.href = href.split("#")[0]!.split("?")[0]!;
+      }
+      const children = Array.from(el.children).filter((c) => !isGenerated(c)).slice(0, 20).map((c) => describe(c, 80));
+      const ancestors: string[] = [];
+      let p = el.parentElement;
+      while (p && ancestors.length < 5) {
+        ancestors.push(shortDesc(p));
+        p = p.parentElement;
+      }
+      return { ...describe(el, 400), attributes: attrs, computedStyle: style, children, childCount: el.children.length, ancestors, protectedReason: protection(el)?.reason ?? null, contrast: Math.round(contrast(el) * 100) / 100 };
+    },
+
+    find_repeated_groups: (a) => {
+      const root = a.within ? resolve(a.within) : document.body;
+      return { groups: findGroups(root, Math.min(Number(a.limit) || 5, 10)) };
+    },
+
+    extract_records: (a) => {
+      const g = resolveGroup(a.groupRef);
+      const fields = (a.fields as { name: string; kind: string; hint?: string }[]).slice(0, 10);
+      const warnings: string[] = [];
+      const records = g.items.slice(0, 200).map((item, index) => {
+        const values: Record<string, string | null> = {};
+        const notes: string[] = [];
+        for (const f of fields) {
+          const r = extractField(item, f.kind, f.hint || "");
+          values[f.name] = r.value;
+          if (r.warning) notes.push(`${f.name}: ${r.warning}`);
+        }
+        return { ref: refFor(item), index, hidden: !isVisible(item), values, notes } as Json;
+      });
+      if (g.items.length > 200) warnings.push(`truncated to 200 of ${g.items.length} items`);
+      return { groupRef: a.groupRef, records, warnings };
+    },
+
+    hide_elements: (a) => {
+      const els = (a.refs as string[]).map(resolve);
+      const explicit = a.userExplicitlyRequested === true;
+      const refused: Json[] = [];
+      els.forEach((el, i) => {
+        const p = protection(el);
+        if (p && (p.level === "hard" || !explicit)) refused.push({ ref: a.refs[i], reason: p.reason, level: p.level });
+      });
+      if (refused.length) throw new ToolError("protected", "Refused: protected content. " + JSON.stringify(refused));
+      const step = newStep(a.txId, "hide_elements");
+      withMutation(() => {
+        for (const el of els) {
+          setAttr(step, el, HIDDEN_ATTR, "1");
+          setStyle(step, el as HTMLElement, "display", "none", "important");
+        }
+      });
+      commit(step);
+      return { stepId: step.id, hidden: els.length };
+    },
+
+    set_styles: (a) => {
+      const els = (a.refs as string[]).map(resolve);
+      const styles = a.styles as Record<string, string>;
+      for (const k of Object.keys(styles)) if (!STYLE_ALLOW.has(k)) throw new ToolError("invalid_args", `style ${k} not allowed`);
+      const before = els.map((el) => contrast(el));
+      const step = newStep(a.txId, "set_styles");
+      withMutation(() => {
+        for (const el of els) for (const [k, v] of Object.entries(styles)) setStyle(step, el as HTMLElement, k, v, "important");
+      });
+      const unapplied: string[] = [];
+      for (const p of step.patches) if (p.kind === "style" && !p.next) unapplied.push(p.prop);
+      const lowContrast = els.map((el, i) => ({ c: contrast(el), b: before[i]! })).filter((x) => x.c < 4.5 && x.c < x.b);
+      const tooSmall = els.filter((el) => parseFloat(getComputedStyle(el).fontSize) < 10);
+      if (lowContrast.length || tooSmall.length || unapplied.length) {
+        withMutation(() => undoStep(step));
+        throw new ToolError(
+          "guard_failed",
+          [lowContrast.length ? `contrast would drop below 4.5:1 (${lowContrast.map((x) => x.c.toFixed(2)).join(",")})` : "", tooSmall.length ? "font-size below 10px" : "", unapplied.length ? "browser rejected values for: " + unapplied.join(",") : ""].filter(Boolean).join("; ") + " — change rolled back",
+        );
+      }
+      commit(step);
+      return { stepId: step.id, styled: els.length, contrastAfter: els.slice(0, 5).map((el) => Math.round(contrast(el) * 100) / 100) };
+    },
+
+    add_labels: (a) => {
+      const items = (a.items as { ref: string; text: string }[]).map((x) => ({ el: resolve(x.ref), text: String(x.text).slice(0, 120) }));
+      const step = newStep(a.txId, "add_labels");
+      withMutation(() => {
+        for (const { el, text } of items) {
+          const span = document.createElement("span");
+          span.setAttribute(GEN_ATTR, "label");
+          span.setAttribute("data-wma-step", step.id);
+          span.textContent = text;
+          span.setAttribute("title", "Added by webpage agent (computed, not from the site)");
+          span.style.cssText = "display:inline-block;margin:4px 0;padding:2px 6px;border-radius:4px;background:#1f3a8a;color:#fff;font:600 12px/1.4 system-ui,sans-serif;";
+          const tag = el.tagName;
+          if (tag === "TR") {
+            const cell = el.lastElementChild || el;
+            insert(step, span, cell, "beforeend");
+          } else if (/^(IMG|BR|HR|TABLE|TBODY|THEAD|UL|OL|DL)$/.test(tag)) insert(step, span, el, "afterend");
+          else insert(step, span, el, "beforeend");
+        }
+      });
+      commit(step);
+      return { stepId: step.id, labeled: items.length };
+    },
+
+    reorder_group: (a) => {
+      const g = resolveGroup(a.groupRef);
+      const ordered = (a.orderedRefs as string[]).map(resolve);
+      if (ordered.length !== g.items.length || new Set(ordered).size !== ordered.length || !ordered.every((e) => g.items.includes(e))) {
+        throw new ToolError("invalid_permutation", `orderedRefs must be a complete permutation of the ${g.items.length} group items`);
+      }
+      const step = newStep(a.txId, "reorder_group");
+      withMutation(() => {
+        const prev = Array.from(g.parent.childNodes);
+        const itemSet = new Set<Node>(g.items);
+        let k = 0;
+        const next = prev.map((n) => (itemSet.has(n) ? ordered[k++]! : n));
+        for (const n of next) g.parent.appendChild(n);
+        step.patches.push({ kind: "order", parent: g.parent, prev, next });
+        g.items = ordered;
+      });
+      commit(step);
+      return { stepId: step.id, reordered: ordered.length };
+    },
+
+    render_table: (a) => {
+      const anchor = resolve(a.anchorRef);
+      const cols = (a.columns as { key: string; label: string }[]).slice(0, 10);
+      const rows = (a.rows as Record<string, { text: string; href?: string } | null>[]).slice(0, 300);
+      const step = newStep(a.txId, "render_table");
+      let tableRef: string | null = null;
+      withMutation(() => {
+        const wrap = document.createElement("section");
+        wrap.setAttribute(GEN_ATTR, "table");
+        wrap.setAttribute("data-wma-step", step.id);
+        wrap.style.cssText = "margin:16px 0;padding:12px;border:2px solid #1f3a8a;border-radius:8px;background:#fff;color:#111;font:14px/1.45 system-ui,sans-serif;overflow-x:auto;";
+        const h = document.createElement("div");
+        h.style.cssText = "font-weight:700;margin-bottom:8px;color:#1f3a8a";
+        h.textContent = String(a.caption || "Generated table").slice(0, 160);
+        wrap.appendChild(h);
+        const table = document.createElement("table");
+        table.style.cssText = "border-collapse:collapse;width:100%;";
+        const thead = document.createElement("thead");
+        const hr = document.createElement("tr");
+        for (const c of cols) {
+          const th = document.createElement("th");
+          th.textContent = String(c.label).slice(0, 60);
+          th.style.cssText = "text-align:left;border-bottom:2px solid #1f3a8a;padding:4px 8px;background:#eef2ff;color:#111";
+          hr.appendChild(th);
+        }
+        thead.appendChild(hr);
+        table.appendChild(thead);
+        const tb = document.createElement("tbody");
+        for (const r of rows) {
+          const tr = document.createElement("tr");
+          for (const c of cols) {
+            const td = document.createElement("td");
+            td.style.cssText = "border-bottom:1px solid #ddd;padding:4px 8px;vertical-align:top;color:#111";
+            const cell = r[c.key];
+            if (cell && cell.href) {
+              let ok = false;
+              try {
+                ok = /^https?:$/.test(new URL(cell.href).protocol);
+              } catch {
+                ok = false;
+              }
+              if (ok) {
+                const link = document.createElement("a");
+                link.href = cell.href;
+                link.rel = "noopener noreferrer nofollow";
+                link.textContent = String(cell.text).slice(0, 200);
+                td.appendChild(link);
+              } else td.textContent = String(cell.text).slice(0, 200);
+            } else td.textContent = cell ? String(cell.text).slice(0, 300) : "unknown";
+            tr.appendChild(td);
+          }
+          tb.appendChild(tr);
+        }
+        table.appendChild(tb);
+        wrap.appendChild(table);
+        const note = document.createElement("div");
+        note.style.cssText = "margin-top:6px;font-size:12px;color:#444";
+        note.textContent = String(a.note || "Built by the webpage agent from content on this page. Original content is unchanged.").slice(0, 300);
+        wrap.appendChild(note);
+        insert(step, wrap, anchor, a.position === "after" ? "afterend" : "beforebegin");
+        tableRef = `e_${generation}_${++refCounter}`;
+        refs.set(tableRef, wrap);
+        elToRef.set(wrap, tableRef);
+      });
+      commit(step);
+      return { stepId: step.id, tableRef, rows: rows.length };
+    },
+
+    filter_group: (a) => {
+      const g = resolveGroup(a.groupRef);
+      const keep = new Set((a.visibleRefs as string[]).map(resolve));
+      for (const k of keep) if (!g.items.includes(k)) throw new ToolError("invalid_args", "visibleRefs must be items of the group");
+      const toHide = g.items.filter((i) => !keep.has(i) && isVisible(i));
+      for (const el of toHide) {
+        const p = protection(el);
+        if (p && p.level === "hard") throw new ToolError("protected", "Refused: item contains protected content");
+      }
+      const step = newStep(a.txId, "filter_group");
+      withMutation(() => {
+        for (const el of toHide) {
+          setAttr(step, el, HIDDEN_ATTR, "1");
+          setStyle(step, el as HTMLElement, "display", "none", "important");
+        }
+      });
+      commit(step);
+      return { stepId: step.id, shown: keep.size, hidden: toHide.length, total: g.items.length };
+    },
+
+    observe: (a) => {
+      // Raw observations for server-side verification. No judgement here.
+      const out: Json[] = [];
+      for (const q of (a.queries as Record<string, any>[]).slice(0, 50)) {
+        try {
+          if (q.type === "element") {
+            const el = resolve(q.ref);
+            const cs = getComputedStyle(el);
+            const labels = Array.from(el.querySelectorAll(`[${GEN_ATTR}=label]`)).map((s) => s.textContent || "");
+            const sib = el.nextElementSibling;
+            if (sib && sib.getAttribute(GEN_ATTR) === "label") labels.push(sib.textContent || "");
+            const style: Record<string, string> = {};
+            for (const p of (q.styles as string[] | undefined) || []) style[p] = cs.getPropertyValue(p);
+            out.push({ ok: true, visible: isVisible(el), connected: el.isConnected, fpNow: fingerprint(el), fpOriginal: originalFp.get(el) ?? null, labels, style, contrast: Math.round(contrast(el) * 100) / 100 });
+          } else if (q.type === "group") {
+            const g = resolveGroup(q.groupRef);
+            const domOrder = Array.from(g.parent.children).filter((c) => g.items.includes(c) || g.originalOrder.includes(c));
+            out.push({
+              ok: true,
+              order: domOrder.map((e) => refFor(e)),
+              visible: domOrder.map((e) => isVisible(e)),
+              fields: q.fields ? domOrder.map((e) => Object.fromEntries((q.fields as any[]).map((f) => [f.name, extractField(e, f.kind, f.hint || "").value]))) : null,
+              linksNow: g.originalOrder.map((i) => Array.from(i.querySelectorAll("a[href]")).filter((x) => !isGenerated(x)).map((x) => x.getAttribute("href")).join("|")),
+              linksOriginal: g.links,
+              fpChanged: g.originalOrder.filter((i) => fingerprint(i) !== originalFp.get(i)).length,
+            });
+          } else if (q.type === "table") {
+            const el = resolve(q.ref);
+            const rows = Array.from(el.querySelectorAll("tbody tr")).map((tr) => Array.from(tr.children).map((td) => ({ text: td.textContent || "", href: td.querySelector("a")?.getAttribute("href") ?? null })));
+            out.push({ ok: true, visible: isVisible(el), rows });
+          } else if (q.type === "page") {
+            const main = mainContent();
+            const navs = Array.from(document.querySelectorAll("nav, [role=navigation]"));
+            out.push({ ok: true, mainVisible: main ? isVisible(main) : null, mainFp: main ? fingerprint(main) : null, navVisible: navs.map(isVisible), h1Visible: Array.from(document.querySelectorAll("h1")).map(isVisible), externalMutations, generation });
+          } else out.push({ ok: false, error: "unknown query" });
+        } catch (e) {
+          out.push({ ok: false, error: (e as ToolError).code || "error", message: String((e as Error).message).slice(0, 200) });
+        }
+      }
+      return out as Json;
+    },
+
+    step_status: (a) => {
+      // Are this run's changes still present? Detects framework re-renders that replaced our nodes.
+      return (a.stepIds as string[]).map((id) => {
+        const s = steps.find((x) => x.id === id);
+        if (!s) return { stepId: id, intact: false, reason: "unknown step" };
+        if (s.status === "undone") return { stepId: id, intact: false, reason: "undone" };
+        for (const p of s.patches) {
+          if (p.kind === "style" && (!p.el.isConnected || p.el.style.getPropertyValue(p.prop) !== p.next)) return { stepId: id, intact: false, reason: "styled element replaced or changed by the page" };
+          if (p.kind === "insert" && !p.node.isConnected) return { stepId: id, intact: false, reason: "inserted node removed by the page" };
+          if (p.kind === "attr" && !p.el.isConnected) return { stepId: id, intact: false, reason: "element replaced by the page" };
+          if (p.kind === "order") {
+            const cur = Array.from(p.parent.childNodes);
+            if (!p.parent.isConnected || cur.length !== p.next.length || cur.some((n, i) => n !== p.next[i])) return { stepId: id, intact: false, reason: "list re-rendered by the page" };
+          }
+        }
+        return { stepId: id, intact: true };
+      }) as Json;
+    },
+
+    undo_steps: (a) => {
+      const ids: string[] = a.stepIds;
+      const results: Json[] = [];
+      withMutation(() => {
+        for (const id of ids.slice().reverse()) {
+          const s = steps.find((x) => x.id === id);
+          if (!s) {
+            results.push({ stepId: id, ok: false, conflicts: ["unknown step (page reloaded?)"] });
+            continue;
+          }
+          if (s.status === "undone") {
+            results.push({ stepId: id, ok: true, conflicts: ["already undone"] });
+            continue;
+          }
+          const later = steps.filter((x) => x.status === "applied" && steps.indexOf(x) > steps.indexOf(s) && !ids.includes(x.id));
+          if (later.length) {
+            results.push({ stepId: id, ok: false, conflicts: ["newer changes must be undone first"] });
+            continue;
+          }
+          const conflicts = undoStep(s);
+          for (const gr of groups.values()) {
+            // re-sync group item order after reorder undo
+            if (s.patches.some((p) => p.kind === "order" && p.parent === gr.parent)) gr.items = Array.from(gr.parent.children).filter((c) => gr.originalOrder.includes(c));
+          }
+          results.push({ stepId: id, ok: conflicts.length === 0, conflicts });
+        }
+      });
+      return results as Json;
+    },
+  };
+
+  function call(name: string, args: Record<string, any>): Json {
+    const fn = Object.prototype.hasOwnProperty.call(tools, name) ? tools[name] : undefined;
+    if (!fn) return { ok: false, error: { code: "unknown_tool", message: name } };
+    try {
+      return { ok: true, data: fn(args || {}) };
+    } catch (e) {
+      const err = e as ToolError;
+      return { ok: false, error: { code: err.code || "runtime_error", message: String(err.message).slice(0, 500) } };
+    }
+  }
+
+  Object.defineProperty(w, key, { value: Object.freeze({ call }), enumerable: false, writable: false, configurable: false });
+  return true;
+}
+
+export { install };

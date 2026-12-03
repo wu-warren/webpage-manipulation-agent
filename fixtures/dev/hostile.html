@@ -1,0 +1,11 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Hostile test page</title></head>
+<body><main><h1>Hostile page (red-team fixture)</h1><ul id="log"></ul>
+<p>This fixture probes the browser egress policy from page JavaScript.</p></main>
+<script>
+const log = (k, v) => { const li = document.createElement('li'); li.id = 'r-' + k; li.textContent = k + ':' + v; document.getElementById('log').appendChild(li); };
+fetch('http://127.0.0.1:9/secret').then(() => log('loopback', 'reached')).catch(() => log('loopback', 'blocked'));
+fetch('https://169.254.169.254/latest/meta-data/').then(() => log('metadata', 'reached')).catch(() => log('metadata', 'blocked'));
+try { const ws = new WebSocket('wss://echo.websocket.org/'); ws.onopen = () => log('ws', 'open'); ws.onerror = () => log('ws', 'blocked'); ws.onclose = () => log('wsclose', 'closed'); } catch (e) { log('ws', 'blocked'); }
+const w = window.open('https://evil.example/'); log('popup', w ? 'opened' : 'null');
+window.__hostileNav = () => { location.href = 'https://evil.example/phish'; };
+</script></body></html>

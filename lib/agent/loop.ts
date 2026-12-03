@@ -1,0 +1,242 @@
+// The runtime agent loop: bounded rounds/tool calls/time, server-validated tools, honest final status.
+import type { Page } from "playwright-core";
+import { z } from "zod";
+import { SYSTEM_PROMPT, userMessage } from "./prompt";
+import { ProviderError, type Message, type ModelProvider, type ToolSpec } from "./provider";
+import { TOOL_SCHEMAS, TOOL_DESCRIPTIONS, TOOL_NAMES, type ToolName } from "../tools/schemas";
+import { ToolExecutor, newRunState, isMutating, type RunState, type StepRecord, type VerificationRecord } from "../tools/executor";
+import { callRuntime } from "../runtime/bridge";
+
+export type RunStatus = "verified" | "no_change" | "needs_clarification" | "refused" | "failed" | "partial";
+
+export interface RunEvent {
+  type: "started" | "model" | "tool_started" | "tool_result" | "verification" | "final" | "error";
+  at: number;
+  [k: string]: unknown;
+}
+
+export interface RunSummary {
+  status: RunStatus;
+  message: string;
+  question?: string;
+  steps: StepRecord[];
+  verifications: VerificationRecord[];
+  toolCalls: { name: string; ok: boolean; ms: number; error?: string }[];
+  rounds: number;
+  durationMs: number;
+  usage: { inputTokens: number; outputTokens: number };
+  model: string;
+  isMock: boolean;
+  rolledBack: boolean;
+  stopReason: string;
+}
+
+export interface RunLimits { maxRounds: number; maxToolCalls: number; maxRepairs: number; runTimeoutMs: number; maxObservationBytes: number }
+
+let cachedSpecs: ToolSpec[] | null = null;
+export function toolSpecs(): ToolSpec[] {
+  if (cachedSpecs) return cachedSpecs;
+  cachedSpecs = TOOL_NAMES.map((name) => {
+    const schema = z.toJSONSchema(TOOL_SCHEMAS[name], { io: "input", unrepresentable: "any" }) as Record<string, unknown>;
+    delete schema.$schema;
+    return { name, description: TOOL_DESCRIPTIONS[name], parameters: schema };
+  });
+  return cachedSpecs;
+}
+
+function sanitizeArgsForTrace(args: unknown): unknown {
+  const s = JSON.stringify(args ?? {});
+  return s.length > 600 ? s.slice(0, 600) + "…" : JSON.parse(s);
+}
+
+function summarizeResult(name: string, r: { ok: boolean; data?: any; error?: any }): string {
+  if (!r.ok) return `${r.error?.code}: ${r.error?.message}`.slice(0, 300);
+  const d = r.data ?? {};
+  switch (name) {
+    case "inspect_page":
+      return `"${d.title}" — ${d.landmarks?.length ?? 0} landmarks, ${d.distractionCandidates?.length ?? 0} distraction candidates, ${d.repeatedGroups?.length ?? 0} repeated groups`;
+    case "find_elements":
+      return `${d.matches?.length ?? 0} match(es)`;
+    case "find_repeated_groups":
+      return (d.groups ?? []).map((g: any) => `${g.groupRef}: ${g.itemCount}× ${g.itemSignature}`).join("; ") || "no groups";
+    case "extract_records":
+      return `${d.recordCount} records; missing ${JSON.stringify(d.missingByField)}`;
+    case "calculate_unit_prices":
+      return `per ${d.targetUnit}: ${d.rankedCount} ranked, ${d.unrankable?.length ?? 0} not comparable`;
+    case "verify":
+      return d.allPassed ? "all assertions passed" : `${(d.results ?? []).filter((x: any) => !x.pass).length} assertion(s) failed`;
+    default:
+      return d.summary ?? (typeof d === "object" ? Object.keys(d).slice(0, 6).join(", ") : String(d));
+  }
+}
+
+export async function runAgent(opts: {
+  page: Page;
+  runtimeKey: string;
+  txId: string;
+  instruction: string;
+  recipeHints: string[];
+  provider: ModelProvider;
+  limits: RunLimits;
+  emit: (e: RunEvent) => void;
+  signal: AbortSignal;
+  state?: RunState;
+}): Promise<RunSummary> {
+  const t0 = Date.now();
+  const { provider, limits, emit } = opts;
+  const state = opts.state ?? newRunState(opts.txId);
+  const exec = new ToolExecutor(opts.page, opts.runtimeKey, state);
+  const messages: Message[] = [{ role: "user", content: userMessage(opts.instruction, opts.recipeHints) }];
+  const toolCalls: RunSummary["toolCalls"] = [];
+  const usage = { inputTokens: 0, outputTokens: 0 };
+  const timeout = AbortSignal.timeout(limits.runTimeoutMs);
+  const signal = AbortSignal.any([opts.signal, timeout]);
+  let rounds = 0;
+  let repairs = 0;
+  let nudged = false;
+  let model = provider.id;
+  let finish: { outcome: string; summary: string; question?: string } | null = null;
+  let stopReason = "";
+
+  emit({ type: "started", at: Date.now(), model: provider.id, isMock: provider.isMock, recipeHints: opts.recipeHints.length });
+
+  outer: while (!finish) {
+    if (rounds >= limits.maxRounds) {
+      stopReason = `model round limit (${limits.maxRounds}) reached`;
+      break;
+    }
+    if (signal.aborted) {
+      stopReason = timeout.aborted ? `time limit (${limits.runTimeoutMs} ms) reached` : "cancelled";
+      break;
+    }
+    rounds++;
+    let completion;
+    try {
+      completion = await provider.complete({ system: SYSTEM_PROMPT, messages, tools: toolSpecs(), signal });
+    } catch (e) {
+      const pe = e instanceof ProviderError ? e : new ProviderError("unavailable", "Model call failed");
+      stopReason = `model error: ${pe.message}`;
+      emit({ type: "error", at: Date.now(), code: pe.code, message: pe.message });
+      break;
+    }
+    model = completion.model ? `${provider.isMock ? "" : "parley:"}${completion.model}`.replace(/^parley:parley:/, "parley:") : provider.id;
+    usage.inputTokens += completion.usage?.inputTokens ?? 0;
+    usage.outputTokens += completion.usage?.outputTokens ?? 0;
+    emit({ type: "model", at: Date.now(), round: rounds, text: completion.text.slice(0, 500), toolCalls: completion.toolCalls.map((t) => t.name) });
+    messages.push({ role: "assistant", content: completion.text, toolCalls: completion.toolCalls });
+
+    if (completion.toolCalls.length === 0) {
+      if (!nudged) {
+        nudged = true;
+        messages.push({ role: "user", content: "Use the tools to act, then call finish. Do not reply with plain text only." });
+        continue;
+      }
+      finish = { outcome: "done", summary: completion.text.slice(0, 1200) || "Model ended without calling finish." };
+      stopReason = "model replied without tools twice";
+      break;
+    }
+
+    for (const tc of completion.toolCalls) {
+      if (tc.name === "finish") {
+        const p = TOOL_SCHEMAS.finish.safeParse(tc.args);
+        if (!p.success) {
+          messages.push({ role: "tool", toolCallId: tc.id, name: tc.name, content: JSON.stringify({ result: { ok: false, error: { code: "invalid_args", message: "finish needs outcome and summary" } } }) });
+          continue;
+        }
+        finish = p.data;
+        stopReason = "finish";
+        messages.push({ role: "tool", toolCallId: tc.id, name: tc.name, content: JSON.stringify({ result: { ok: true } }) });
+        // answer any remaining tool calls so native protocols stay well-formed; ignore their effects
+        continue;
+      }
+      if (finish) {
+        messages.push({ role: "tool", toolCallId: tc.id, name: tc.name, content: JSON.stringify({ result: { ok: false, error: { code: "ignored", message: "called after finish" } } }) });
+        continue;
+      }
+      if (toolCalls.length >= limits.maxToolCalls) {
+        stopReason = `tool call limit (${limits.maxToolCalls}) reached`;
+        break outer;
+      }
+      if (signal.aborted) {
+        stopReason = timeout.aborted ? `time limit (${limits.runTimeoutMs} ms) reached` : "cancelled";
+        break outer;
+      }
+      const started = Date.now();
+      emit({ type: "tool_started", at: started, name: tc.name, args: sanitizeArgsForTrace(tc.args) });
+      const r = tc.argsError ? { ok: false, error: { code: "invalid_args", message: tc.argsError } } : await exec.execute(tc.name, tc.args);
+      const ms = Date.now() - started;
+      toolCalls.push({ name: tc.name, ok: r.ok, ms, ...(r.ok ? {} : { error: r.error?.code }) });
+      emit({ type: "tool_result", at: Date.now(), name: tc.name, ok: r.ok, ms, summary: summarizeResult(tc.name, r), mutating: isMutating(tc.name) });
+      if (isMutating(tc.name) || tc.name === "verify") {
+        const vs = state.verifications.slice(-12).filter((v) => v.tool === tc.name);
+        if (vs.length) emit({ type: "verification", at: Date.now(), tool: tc.name, results: vs.map((v) => ({ assertion: v.assertion, pass: v.pass, expected: v.expected, actual: v.actual })) });
+      }
+      if (!r.ok && r.error?.code === "verification_failed") {
+        repairs++;
+        if (repairs > limits.maxRepairs) {
+          stopReason = `verification failed after ${limits.maxRepairs} repair attempts`;
+          break outer;
+        }
+      }
+      let content = JSON.stringify({ untrusted_page_data: true, result: r });
+      if (content.length > limits.maxObservationBytes) {
+        content = JSON.stringify({ untrusted_page_data: true, result: { ok: r.ok, error: r.error, truncated: true, preview: JSON.stringify(r.data).slice(0, limits.maxObservationBytes - 500) } });
+      }
+      messages.push({ role: "tool", toolCallId: tc.id, name: tc.name, content });
+    }
+  }
+
+  // ---- final status (decided by verified tool outcomes, never by model opinion alone) ----
+  let rolledBack = false;
+  let status: RunStatus;
+  let message = finish?.summary ?? "";
+  const stepIds = state.steps.map((s) => s.stepId);
+  let intact = true;
+  if (stepIds.length) {
+    const st = await callRuntime<{ stepId: string; intact: boolean; reason?: string }[]>(opts.page, opts.runtimeKey, "step_status", { stepIds });
+    const broken = st.ok ? st.data.filter((x) => !x.intact) : [];
+    if (!st.ok || broken.length) {
+      intact = false;
+      message += ` [Server check: ${st.ok ? broken.length + " change(s) no longer present: " + broken.map((b) => b.reason).join("; ") : "could not read page state (" + st.error.code + ")"}]`;
+    }
+  }
+  const failedStop = !finish && stepIds.length > 0;
+  if (failedStop || !intact) {
+    if (stepIds.length) {
+      const u = await callRuntime<{ ok: boolean }[]>(opts.page, opts.runtimeKey, "undo_steps", { stepIds });
+      rolledBack = u.ok;
+    }
+    status = "failed";
+    message = `${stopReason || "changes did not persist"}. ${rolledBack ? "All changes from this run were rolled back." : "Rollback could not be confirmed; use Reset."}${message ? " " + message : ""}`;
+    state.steps = [];
+  } else if (!finish) {
+    status = "failed";
+    message = `Stopped: ${stopReason}. No changes were made.`;
+  } else if (finish.outcome === "needs_clarification") {
+    status = "needs_clarification";
+  } else if (finish.outcome === "cannot_do") {
+    status = stepIds.length ? "partial" : "refused";
+  } else {
+    status = stepIds.length ? "verified" : "no_change";
+  }
+
+  const summary: RunSummary = {
+    status,
+    message: message.trim().slice(0, 1500),
+    question: finish?.question,
+    steps: state.steps,
+    verifications: state.verifications,
+    toolCalls,
+    rounds,
+    durationMs: Date.now() - t0,
+    usage,
+    model,
+    isMock: provider.isMock,
+    rolledBack,
+    stopReason: stopReason || "finish",
+  };
+  emit({ type: "final", at: Date.now(), status, message: summary.message, question: summary.question, steps: state.steps.length, toolCalls: toolCalls.length, rounds, durationMs: summary.durationMs, rolledBack, model, isMock: provider.isMock, usage });
+  return summary;
+}
+
+export type { ToolName };

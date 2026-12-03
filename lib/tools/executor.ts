@@ -1,0 +1,487 @@
+// Executes validated tool calls against the in-page runtime, keeps server-side datasets/calculations,
+// and auto-verifies every mutation against the actual DOM. Failed verification rolls the step back.
+import type { Page } from "playwright-core";
+import { randomBytes } from "node:crypto";
+import { callRuntime } from "../runtime/bridge";
+import { TOOL_SCHEMAS, MUTATING, type ToolName, type AssertionT, type WhereT } from "./schemas";
+import { calculateUnitPrices, parsePrice, parseQuantity, type TargetUnit } from "./units";
+
+export interface ToolResult { ok: boolean; data?: unknown; error?: { code: string; message: string }; warnings?: string[] }
+
+export interface Dataset {
+  id: string;
+  groupRef: string;
+  fields: { name: string; kind: string; hint?: string }[];
+  records: { ref: string; index: number; hidden: boolean; values: Record<string, string | null>; notes: string[] }[];
+}
+export interface Calc { id: string; datasetId: string; result: ReturnType<typeof calculateUnitPrices>; priceField: string; quantityField: string }
+export interface StepRecord { stepId: string; tool: ToolName; summary: string; verified: boolean }
+export interface VerificationRecord { tool: string; assertion: string; pass: boolean; expected: unknown; actual: unknown }
+
+export interface RunState {
+  txId: string;
+  datasets: Map<string, Dataset>;
+  calcs: Map<string, Calc>;
+  steps: StepRecord[];
+  verifications: VerificationRecord[];
+  baseline: { mainFp: string | null } | null;
+  /** Sanitized structural profile for OKF export: no page text beyond titles/signatures. */
+  profile: PageProfile;
+  /** Tool calls that succeeded, with ref-free arguments, for recipe generalization. */
+  usedSteps: { tool: string; args: Record<string, unknown> }[];
+}
+export interface PageProfile {
+  title: string | null;
+  url: string | null;
+  hasMainContent: boolean | null;
+  landmarks: number | null;
+  distractionCandidates: number | null;
+  groups: { signature: string; itemCount: number; coverage: Record<string, number> }[];
+  extractedFields: { name: string; kind: string; missing: number; total: number }[];
+}
+
+export function newRunState(txId: string): RunState {
+  return { txId, datasets: new Map(), calcs: new Map(), steps: [], verifications: [], baseline: null, usedSteps: [], profile: { title: null, url: null, hasMainContent: null, landmarks: null, distractionCandidates: null, groups: [], extractedFields: [] } };
+}
+
+const sid = (p: string) => `${p}_${randomBytes(5).toString("hex")}`;
+
+function err(code: string, message: string): ToolResult {
+  return { ok: false, error: { code, message } };
+}
+
+function numeric(v: string | null): number | null {
+  if (v == null) return null;
+  const p = parsePrice(v);
+  if (p.ok) return Number(p.micros) / 1e6;
+  const m = v.replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
+  return m ? Number(m[0]) : null;
+}
+
+export function matchesWhere(value: string | null, w: WhereT): boolean {
+  if (w.op === "contains" || w.op === "not_contains") {
+    const has = (value ?? "").toLowerCase().includes(String(w.value).toLowerCase());
+    return w.op === "contains" ? has : !has;
+  }
+  if (w.op === "equals") {
+    const n = numeric(value);
+    if (typeof w.value === "number") return n !== null && n === w.value;
+    return (value ?? "").trim().toLowerCase() === String(w.value).trim().toLowerCase();
+  }
+  const n = numeric(value);
+  const t = typeof w.value === "number" ? w.value : Number(w.value);
+  if (n === null || !Number.isFinite(t)) return false; // unknown values never match numeric filters
+  return w.op === "lt" ? n < t : w.op === "lte" ? n <= t : w.op === "gt" ? n > t : n >= t;
+}
+
+function sortRecords(records: Dataset["records"], field: string, dir: "asc" | "desc", numericSort?: boolean) {
+  const withIdx = records.map((r, i) => ({ r, i }));
+  const isNum = numericSort ?? records.filter((r) => numeric(r.values[field] ?? null) !== null).length >= records.length / 2;
+  withIdx.sort((a, b) => {
+    const va = a.r.values[field] ?? null;
+    const vb = b.r.values[field] ?? null;
+    if (va === null && vb === null) return a.i - b.i;
+    if (va === null) return 1; // unknowns last regardless of direction
+    if (vb === null) return -1;
+    let c: number;
+    if (isNum) {
+      const na = numeric(va), nb = numeric(vb);
+      if (na === null || nb === null) c = na === null ? (nb === null ? 0 : 1) : -1;
+      else c = na - nb;
+    } else c = va.localeCompare(vb);
+    if (dir === "desc") c = -c;
+    return c || a.i - b.i;
+  });
+  return withIdx.map((x) => x.r);
+}
+
+export class ToolExecutor {
+  constructor(private page: Page, private key: string, private state: RunState) {}
+
+  private rt<T = any>(name: string, args: unknown) {
+    return callRuntime<T>(this.page, this.key, name, args);
+  }
+
+  async execute(name: string, rawArgs: unknown): Promise<ToolResult> {
+    if (!(name in TOOL_SCHEMAS) || name === "finish") return err("unknown_tool", `Unknown tool ${name}`);
+    const parsed = TOOL_SCHEMAS[name as ToolName].safeParse(rawArgs ?? {});
+    if (!parsed.success) {
+      return err("invalid_args", parsed.error.issues.slice(0, 5).map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; "));
+    }
+    const args = parsed.data as any;
+    try {
+      if (!this.state.baseline) {
+        const o = await this.rt<any[]>("observe", { queries: [{ type: "page" }] });
+        this.state.baseline = { mainFp: o.ok ? o.data[0]?.mainFp ?? null : null };
+      }
+      const res = await this.dispatch(name as ToolName, args);
+      if (res.ok) this.record(name as ToolName, args, res.data as any);
+      return res;
+    } catch (e) {
+      return err("tool_exception", String((e as Error).message || e).split("\n")[0]!.slice(0, 300));
+    }
+  }
+
+  private async dispatch(name: ToolName, a: any): Promise<ToolResult> {
+    const tx = this.state.txId;
+    switch (name) {
+      case "inspect_page":
+      case "find_elements":
+      case "inspect_element":
+      case "find_repeated_groups":
+        return this.rt(name, a);
+
+      case "extract_records": {
+        const r = await this.rt<{ records: Dataset["records"]; warnings: string[] }>("extract_records", a);
+        if (!r.ok) return r;
+        const ds: Dataset = { id: sid("ds"), groupRef: a.groupRef, fields: a.fields, records: r.data.records };
+        this.state.datasets.set(ds.id, ds);
+        const missing: Record<string, number> = {};
+        for (const f of a.fields) missing[f.name] = ds.records.filter((x) => x.values[f.name] == null).length;
+        return {
+          ok: true,
+          data: { datasetId: ds.id, recordCount: ds.records.length, missingByField: missing, records: ds.records.slice(0, 40), truncatedForDisplay: ds.records.length > 40 },
+          warnings: r.data.warnings,
+        };
+      }
+
+      case "calculate_unit_prices": {
+        const ds = this.state.datasets.get(a.datasetId);
+        if (!ds) return err("unknown_dataset", "Unknown datasetId; call extract_records first");
+        const pf = a.priceField ?? ds.fields.find((f) => f.kind === "price")?.name;
+        const qf = a.quantityField ?? ds.fields.find((f) => f.kind === "quantity")?.name;
+        if (!pf || !qf) return err("invalid_args", "dataset needs a price field and a quantity field");
+        const visible = ds.records.filter((r) => !r.hidden);
+        const result = calculateUnitPrices(visible.map((r) => ({ ref: r.ref, price: r.values[pf] ?? null, quantity: r.values[qf] ?? null })), a.targetUnit as TargetUnit | "auto");
+        const calc: Calc = { id: sid("calc"), datasetId: ds.id, result, priceField: pf, quantityField: qf };
+        this.state.calcs.set(calc.id, calc);
+        return {
+          ok: true,
+          data: {
+            calcId: calc.id,
+            targetUnit: result.target,
+            currency: result.currency,
+            rankedCount: result.rankedRefs.length,
+            unrankable: result.rows.filter((r) => !r.rankable).map((r) => ({ ref: r.ref, reason: r.reason, priceText: r.priceText, quantityText: r.quantityText })),
+            rows: result.rows.map((r) => ({ ref: r.ref, label: r.label, unitPrice: r.unitPrice === null ? null : Number(r.unitPrice.toFixed(6)) })),
+            rankedRefs: result.rankedRefs,
+          },
+          warnings: result.warnings,
+        };
+      }
+
+      case "hide_elements": {
+        const r = await this.rt<{ stepId: string }>("hide_elements", { refs: a.refs, userExplicitlyRequested: a.userExplicitlyRequested === true, txId: tx });
+        if (!r.ok) return r;
+        return this.autoVerify(name, r.data.stepId, `hid ${a.refs.length} element(s)`, [
+          ...a.refs.map((ref: string) => ({ type: "hidden", ref }) as AssertionT),
+          { type: "protected_visible" },
+        ]);
+      }
+
+      case "set_styles": {
+        const r = await this.rt<{ stepId: string; contrastAfter: number[] }>("set_styles", { refs: a.refs, styles: a.styles, txId: tx });
+        if (!r.ok) return r;
+        const checks: AssertionT[] = [{ type: "protected_visible" }, { type: "source_unchanged", refs: a.refs }];
+        if (a.styles["font-size"]?.endsWith("px")) checks.push(...a.refs.slice(0, 10).map((ref: string) => ({ type: "style", ref, property: "font-size", equals: a.styles["font-size"] }) as AssertionT));
+        return this.autoVerify(name, r.data.stepId, `styled ${a.refs.length} element(s): ${Object.keys(a.styles).join(", ")}`, checks, { contrastAfter: r.data.contrastAfter });
+      }
+
+      case "add_labels": {
+        let items: { ref: string; text: string }[];
+        let checks: AssertionT[];
+        if ("calcId" in a) {
+          const c = this.state.calcs.get(a.calcId);
+          if (!c) return err("unknown_calc", "Unknown calcId");
+          items = c.result.rows.map((r) => ({ ref: r.ref, text: r.label ?? `Unit price: not comparable (${r.reason})`.slice(0, 120) }));
+          checks = [{ type: "labels_present", calcId: a.calcId }];
+        } else {
+          items = a.items.map((i: { ref: string; text: string }) => ({ ref: i.ref, text: `✦ ${i.text}` }));
+          checks = [];
+        }
+        const r = await this.rt<{ stepId: string }>("add_labels", { items, txId: tx });
+        if (!r.ok) return r;
+        checks.push({ type: "source_unchanged", refs: items.map((i) => i.ref) }, { type: "protected_visible" });
+        return this.autoVerify(name, r.data.stepId, `added ${items.length} label(s)`, checks);
+      }
+
+      case "reorder_group": {
+        let ordered: string[];
+        if ("calcId" in a) {
+          const c = this.state.calcs.get(a.calcId);
+          if (!c) return err("unknown_calc", "Unknown calcId");
+          const ds = this.state.datasets.get(c.datasetId)!;
+          if (ds.groupRef !== a.groupRef) return err("invalid_args", "calcId belongs to a different group");
+          const ranked = a.direction === "desc" ? [...c.result.rankedRefs].reverse() : c.result.rankedRefs;
+          const rest = ds.records.map((r) => r.ref).filter((ref) => !ranked.includes(ref));
+          ordered = [...ranked, ...rest];
+        } else {
+          const ds = this.state.datasets.get(a.datasetId);
+          if (!ds) return err("unknown_dataset", "Unknown datasetId");
+          if (ds.groupRef !== a.groupRef) return err("invalid_args", "datasetId belongs to a different group");
+          if (!ds.fields.some((f) => f.name === a.sortBy)) return err("invalid_args", `unknown field ${a.sortBy}`);
+          ordered = sortRecords(ds.records, a.sortBy, a.direction, a.numeric).map((r) => r.ref);
+        }
+        const r = await this.rt<{ stepId: string }>("reorder_group", { groupRef: a.groupRef, orderedRefs: ordered, txId: tx });
+        if (!r.ok) return r;
+        const checks: AssertionT[] = [{ type: "source_unchanged", groupRef: a.groupRef }, { type: "protected_visible" }];
+        if ("calcId" in a && a.direction !== "desc") checks.push({ type: "sorted_by_unit_price", groupRef: a.groupRef, calcId: a.calcId });
+        return this.autoVerify(name, r.data.stepId, `reordered ${ordered.length} items`, checks, { order: ordered }, { groupRef: a.groupRef, expectedOrder: ordered });
+      }
+
+      case "filter_group": {
+        let visible: string[];
+        if ("datasetId" in a) {
+          const ds = this.state.datasets.get(a.datasetId);
+          if (!ds) return err("unknown_dataset", "Unknown datasetId");
+          if (ds.groupRef !== a.groupRef) return err("invalid_args", "datasetId belongs to a different group");
+          if (!ds.fields.some((f) => f.name === a.where.field)) return err("invalid_args", `unknown field ${a.where.field}`);
+          visible = ds.records.filter((r) => matchesWhere(r.values[a.where.field] ?? null, a.where)).map((r) => r.ref);
+          const unknown = ds.records.filter((r) => r.values[a.where.field] == null).length;
+          if (visible.length === 0) return err("empty_filter", `No items match; nothing hidden. (${unknown} item(s) have unknown ${a.where.field})`);
+        } else visible = a.visibleRefs;
+        const r = await this.rt<{ stepId: string; shown: number; hidden: number; total: number }>("filter_group", { groupRef: a.groupRef, visibleRefs: visible, txId: tx });
+        if (!r.ok) return r;
+        const checks: AssertionT[] = [...visible.slice(0, 50).map((ref) => ({ type: "visible", ref }) as AssertionT), { type: "source_unchanged", groupRef: a.groupRef }, { type: "protected_visible" }];
+        return this.autoVerify(name, r.data.stepId, `filtered group: ${r.data.shown} shown, ${r.data.hidden} hidden of ${r.data.total}`, checks, r.data);
+      }
+
+      case "render_table": {
+        const ds = this.state.datasets.get(a.datasetId);
+        if (!ds) return err("unknown_dataset", "Unknown datasetId");
+        for (const c of a.columns) if (!ds.fields.some((f) => f.name === c.field) && c.field !== "unit_price") return err("invalid_args", `unknown field ${c.field}`);
+        let recs = ds.records.slice();
+        if (a.where) recs = recs.filter((r) => matchesWhere(r.values[a.where.field] ?? null, a.where));
+        const calc = a.calcId ? this.state.calcs.get(a.calcId) : undefined;
+        if (a.calcId && !calc) return err("unknown_calc", "Unknown calcId");
+        if (calc) {
+          const rank = new Map(calc.result.rankedRefs.map((ref, i) => [ref, i]));
+          recs.sort((x, y) => (rank.get(x.ref) ?? 1e9) - (rank.get(y.ref) ?? 1e9) || x.index - y.index);
+        } else if (a.sortBy) recs = sortRecords(recs, a.sortBy.field, a.sortBy.direction, a.sortBy.numeric);
+        const linkField = ds.fields.find((f) => f.kind === "link")?.name;
+        const columns = a.columns.map((c: { field: string; label: string }) => ({ key: c.field, label: c.label }));
+        if (calc && !columns.some((c: { key: string }) => c.key === "unit_price")) columns.push({ key: "unit_price", label: `Unit price (per ${calc.result.target})` });
+        const rows = recs.map((r) => {
+          const row: Record<string, { text: string; href?: string } | null> = {};
+          for (const c of columns) {
+            if (c.key === "unit_price") {
+              const cr = calc?.result.rows.find((x) => x.ref === r.ref);
+              row[c.key] = { text: cr?.label?.replace(/^Unit price: /, "") ?? `not comparable${cr?.reason ? ` (${cr.reason})` : ""}` };
+              continue;
+            }
+            const v = r.values[c.key];
+            const isTitle = ds.fields.find((f) => f.name === c.key)?.kind === "title";
+            const href = isTitle && linkField ? r.values[linkField] : ds.fields.find((f) => f.name === c.key)?.kind === "link" ? v : null;
+            row[c.key] = v == null ? null : href && /^https?:\/\//.test(href) ? { text: isTitle ? v : "link", href } : { text: v };
+          }
+          return row;
+        });
+        const r = await this.rt<{ stepId: string; tableRef: string }>("render_table", {
+          anchorRef: a.anchorRef, position: a.position, caption: a.caption, columns, rows, txId: tx,
+          note: `Built by the webpage agent from ${recs.length} of ${ds.records.length} items on this page${a.where ? " (filtered)" : ""}. Unknown = not shown on the page. Original content is unchanged.`,
+        });
+        if (!r.ok) return r;
+        let hideStep: string | null = null;
+        if (a.hideOriginal) {
+          const parentRef = await this.groupParentRef(ds.groupRef);
+          if (parentRef) {
+            const h = await this.rt<{ stepId: string }>("hide_elements", { refs: [parentRef], txId: tx });
+            if (h.ok) hideStep = h.data.stepId;
+          }
+        }
+        const v = await this.autoVerify(name, r.data.stepId, `rendered table with ${rows.length} rows`, [{ type: "table_rows", tableRef: r.data.tableRef, expected: rows.length }, { type: "protected_visible" }], { tableRef: r.data.tableRef, rows: rows.length, originalHidden: !!hideStep }, undefined, { rows, columns: columns.map((c: { key: string }) => c.key) });
+        if (hideStep) {
+          if (v.ok) this.state.steps.push({ stepId: hideStep, tool: "hide_elements", summary: "hid original list (table replaces it)", verified: true });
+          else await this.rt("undo_steps", { stepIds: [hideStep] });
+        }
+        return v;
+      }
+
+      case "verify": {
+        const results = await this.runAssertions(a.assertions, "verify");
+        return { ok: true, data: { allPassed: results.every((r) => r.pass), results } };
+      }
+
+      case "undo_last_step": {
+        const last = this.state.steps.pop();
+        if (!last) return err("nothing_to_undo", "No change in this run to undo");
+        const r = await this.rt<{ ok: boolean; conflicts: string[] }[]>("undo_steps", { stepIds: [last.stepId] });
+        if (!r.ok) return r;
+        return { ok: r.data[0]?.ok ?? false, data: { undone: last.summary, conflicts: r.data[0]?.conflicts ?? [] } };
+      }
+      default:
+        return err("unknown_tool", name);
+    }
+  }
+
+  private record(name: ToolName, args: any, data: any) {
+    const P = this.state.profile;
+    if (name === "inspect_page" && data) {
+      P.title = typeof data.title === "string" ? data.title.slice(0, 120) : null;
+      P.url = typeof data.url === "string" ? data.url : null;
+      P.hasMainContent = !!data.mainContent;
+      P.landmarks = data.landmarks?.length ?? null;
+      P.distractionCandidates = data.distractionCandidates?.length ?? null;
+    }
+    if (name === "find_repeated_groups" && data?.groups) {
+      P.groups = data.groups.slice(0, 5).map((g: any) => ({ signature: String(g.itemSignature).slice(0, 60), itemCount: g.itemCount, coverage: g.coverage }));
+    }
+    if (name === "extract_records" && data?.missingByField) {
+      P.extractedFields = (args.fields as { name: string; kind: string }[]).map((f) => ({ name: f.name, kind: f.kind, missing: data.missingByField[f.name] ?? 0, total: data.recordCount }));
+    }
+    // ref-free argument shapes for recipe generalization
+    const keep: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(args ?? {})) {
+      if (/ref|Refs|Id$|items|reason|caption/i.test(k)) continue;
+      keep[k] = v;
+    }
+    if (name !== "verify") this.state.usedSteps.push({ tool: name, args: keep });
+  }
+
+  private async groupParentRef(groupRef: string): Promise<string | null> {
+    const g = await this.rt<{ groups: { groupRef: string; parentRef: string }[] }>("find_repeated_groups", { limit: 10 });
+    if (!g.ok) return null;
+    return g.data.groups.find((x) => x.groupRef === groupRef)?.parentRef ?? null;
+  }
+
+  /** Run assertions; on any failure undo the step and return an error the model can repair from. */
+  private async autoVerify(tool: ToolName, stepId: string, summary: string, checks: AssertionT[], extra?: unknown, order?: { groupRef: string; expectedOrder: string[] }, table?: { rows: Record<string, { text: string; href?: string } | null>[]; columns: string[] }): Promise<ToolResult> {
+    const results = await this.runAssertions(checks, tool, order, table);
+    const failed = results.filter((r) => !r.pass);
+    if (failed.length) {
+      const u = await this.rt<{ ok: boolean; conflicts: string[] }[]>("undo_steps", { stepIds: [stepId] });
+      const rolledBack = u.ok && u.data.every((x) => x.ok);
+      return { ok: false, error: { code: "verification_failed", message: `Change rolled back${rolledBack ? "" : " (with conflicts)"}: ` + failed.map((f) => `${f.assertion} expected ${JSON.stringify(f.expected)} got ${JSON.stringify(f.actual)}`).join("; ").slice(0, 600) }, data: { results } };
+    }
+    this.state.steps.push({ stepId, tool, summary, verified: true });
+    return { ok: true, data: { stepId, summary, verified: results.map((r) => `${r.assertion}: pass`), ...(extra && typeof extra === "object" ? extra : {}) } };
+  }
+
+  async runAssertions(checks: AssertionT[], tool: string, order?: { groupRef: string; expectedOrder: string[] }, table?: { rows: Record<string, { text: string; href?: string } | null>[]; columns: string[] }) {
+    const out: VerificationRecord[] = [];
+    const push = (assertion: string, pass: boolean, expected: unknown, actual: unknown) => out.push({ tool, assertion, pass, expected, actual });
+    for (const c of checks) {
+      switch (c.type) {
+        case "hidden":
+        case "visible": {
+          const o = await this.rt<any[]>("observe", { queries: [{ type: "element", ref: c.ref }] });
+          const ob = o.ok ? o.data[0] : null;
+          push(`${c.type}(${c.ref})`, !!ob?.ok && ob.visible === (c.type === "visible"), c.type, ob?.ok ? (ob.visible ? "visible" : "hidden") : ob?.error ?? "error");
+          break;
+        }
+        case "style": {
+          const o = await this.rt<any[]>("observe", { queries: [{ type: "element", ref: c.ref, styles: [c.property] }] });
+          const actual = o.ok && o.data[0]?.ok ? String(o.data[0].style[c.property]) : null;
+          const norm = (s: string | null) => (s ?? "").replace(/\s+/g, "").replace(/"/g, "").toLowerCase();
+          push(`style(${c.ref}).${c.property}`, norm(actual) === norm(c.equals), c.equals, actual);
+          break;
+        }
+        case "labels_present": {
+          const calc = this.state.calcs.get(c.calcId);
+          if (!calc) {
+            push("labels_present", false, "known calcId", "unknown");
+            break;
+          }
+          const o = await this.rt<any[]>("observe", { queries: calc.result.rows.map((r) => ({ type: "element", ref: r.ref })) });
+          let ok = o.ok;
+          const bad: string[] = [];
+          if (o.ok)
+            calc.result.rows.forEach((r, i) => {
+              const ob = o.data[i];
+              const want = r.label ?? `Unit price: not comparable (${r.reason})`.slice(0, 120);
+              if (!ob?.ok || !ob.labels.includes(want)) {
+                ok = false;
+                bad.push(r.ref);
+              }
+            });
+          push("labels_present", ok, `${calc.result.rows.length} exact computed labels`, bad.length ? `missing/mismatched on ${bad.join(",")}` : "all present");
+          break;
+        }
+        case "sorted_by_unit_price": {
+          // Independent check: re-read price & quantity text from the live DOM in current order and recompute.
+          const calc = this.state.calcs.get(c.calcId);
+          const ds = calc ? this.state.datasets.get(calc.datasetId) : undefined;
+          if (!calc || !ds) {
+            push("sorted_by_unit_price", false, "known calcId", "unknown");
+            break;
+          }
+          const fields = ds.fields.filter((f) => f.name === calc.priceField || f.name === calc.quantityField);
+          const o = await this.rt<any[]>("observe", { queries: [{ type: "group", groupRef: c.groupRef, fields }] });
+          const ob = o.ok ? o.data[0] : null;
+          if (!ob?.ok) {
+            push("sorted_by_unit_price", false, "group readable", ob?.error ?? "error");
+            break;
+          }
+          const recomputed = calculateUnitPrices(
+            (ob.order as string[]).map((ref, i) => ({ ref, price: ob.fields[i][calc.priceField], quantity: ob.fields[i][calc.quantityField] })),
+            calc.result.target,
+          );
+          const seq = recomputed.rows.map((r) => (r.rankable ? r.unitPrice! : null));
+          const firstUnrankable = seq.findIndex((v) => v === null);
+          const rankedPart = (firstUnrankable === -1 ? seq : seq.slice(0, firstUnrankable)) as number[];
+          const nonDecreasing = rankedPart.every((v, i) => i === 0 || v >= rankedPart[i - 1]! - 1e-12);
+          const noRankedAfterUnranked = firstUnrankable === -1 || seq.slice(firstUnrankable).every((v) => v === null);
+          push("sorted_by_unit_price", nonDecreasing && noRankedAfterUnranked && rankedPart.length === calc.result.rankedRefs.length, "ranked items ascending, unrankable last", rankedPart.map((v) => Number(v.toFixed(4))));
+          break;
+        }
+        case "source_unchanged": {
+          const queries = c.groupRef ? [{ type: "group", groupRef: c.groupRef }] : (c.refs ?? []).map((ref) => ({ type: "element", ref }));
+          const o = await this.rt<any[]>("observe", { queries });
+          if (!o.ok) {
+            push("source_unchanged", false, "readable", o.error.code);
+            break;
+          }
+          if (c.groupRef) {
+            const ob = o.data[0];
+            const linksSame = ob?.ok && JSON.stringify(ob.linksNow) === JSON.stringify(ob.linksOriginal);
+            push("source_unchanged(group text+links)", !!ob?.ok && ob.fpChanged === 0 && linksSame, "0 items changed, links identical", ob?.ok ? `${ob.fpChanged} changed, links ${linksSame ? "identical" : "differ"}` : ob?.error);
+          } else {
+            const changed = o.data.filter((x: any) => !x.ok || x.fpNow !== x.fpOriginal).length;
+            push("source_unchanged(elements)", changed === 0, "original text and links unchanged", `${changed} changed`);
+          }
+          break;
+        }
+        case "table_rows": {
+          const o = await this.rt<any[]>("observe", { queries: [{ type: "table", ref: c.tableRef }] });
+          const ob = o.ok ? o.data[0] : null;
+          let pass = !!ob?.ok && ob.visible && ob.rows.length === c.expected;
+          let actual: unknown = ob?.ok ? `${ob.rows.length} rows${ob.visible ? "" : " (not visible)"}` : ob?.error;
+          if (pass && table) {
+            // cell-level comparison with the server-side dataset
+            for (let i = 0; i < table.rows.length && pass; i++) {
+              table.columns.forEach((col, j) => {
+                const want = table.rows[i]![col];
+                const got = ob.rows[i][j];
+                if ((want ? want.text : "unknown") !== got.text || (want?.href ?? null) !== (got.href ?? null)) {
+                  pass = false;
+                  actual = `row ${i} col ${col} mismatch`;
+                }
+              });
+            }
+          }
+          push("table_rows", pass, c.expected, actual);
+          break;
+        }
+        case "protected_visible": {
+          const o = await this.rt<any[]>("observe", { queries: [{ type: "page" }] });
+          const ob = o.ok ? o.data[0] : null;
+          const mainOk = ob?.ok && ob.mainVisible !== false;
+          const mainSame = !this.state.baseline?.mainFp || !ob?.mainFp || ob.mainFp === this.state.baseline.mainFp || tool === "reorder_group" || tool === "filter_group" || tool === "add_labels" || tool === "render_table";
+          push("protected_visible(main content visible)", !!mainOk && !!mainSame, "main visible & unchanged text", ob?.ok ? { mainVisible: ob.mainVisible, mainTextUnchanged: mainSame } : ob?.error);
+          break;
+        }
+      }
+    }
+    if (order) {
+      const o = await this.rt<any[]>("observe", { queries: [{ type: "group", groupRef: order.groupRef }] });
+      const ob = o.ok ? o.data[0] : null;
+      out.push({ tool, assertion: "group_order_matches", pass: !!ob?.ok && JSON.stringify(ob.order) === JSON.stringify(order.expectedOrder), expected: order.expectedOrder.length + " items in requested order", actual: ob?.ok ? (JSON.stringify(ob.order) === JSON.stringify(order.expectedOrder) ? "match" : "mismatch") : ob?.error });
+    }
+    this.state.verifications.push(...out);
+    return out;
+  }
+}
+
+export function isMutating(name: string) {
+  return MUTATING.has(name as ToolName);
+}

@@ -1,0 +1,141 @@
+import { describe, it, expect } from "vitest";
+import { checkUrlSyntax, isPrivateIP, redactUrl } from "@/lib/security/urls";
+import { decide } from "@/lib/browser/guard";
+import { TOOL_SCHEMAS } from "@/lib/tools/schemas";
+import { ParleyProvider, parleyConfigFromEnv } from "@/lib/agent/providers/parley";
+import { ProviderError } from "@/lib/agent/provider";
+import { matchesWhere } from "@/lib/tools/executor";
+
+const approved = ["en.wikipedia.org", "books.toscrape.com"];
+
+describe("URL policy", () => {
+  it.each([
+    ["http://en.wikipedia.org/", "https"],
+    ["https://user:pw@en.wikipedia.org/", "Credentials"],
+    ["https://en.wikipedia.org:8443/", "Non-standard"],
+    ["https://127.0.0.1/", "IP-address"],
+    ["https://[::1]/", "IP-address"],
+    ["https://169.254.169.254/latest/meta-data", "IP-address"],
+    ["https://localhost/", "Internal"],
+    ["https://metadata.google.internal/", "Internal"],
+    ["https://evil.com/", "allowlist"],
+    ["https://en.wikipedia.org.evil.com/", "allowlist"],
+    ["file:///etc/passwd", "https"],
+    ["javascript:alert(1)", "https"],
+    ["not a url", "valid"],
+  ])("rejects %s", (u, why) => {
+    const r = checkUrlSyntax(u, approved);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(new RegExp(why, "i"));
+  });
+  it("accepts allowlisted https and subdomains, and fixtures", () => {
+    expect(checkUrlSyntax("https://en.wikipedia.org/wiki/Coffee", approved).ok).toBe(true);
+    expect(checkUrlSyntax("https://fixtures.wma.invalid/dev/grocery-a.html", approved).ok).toBe(true);
+  });
+  it("classifies private and reserved IPs", () => {
+    for (const ip of ["10.0.0.1", "172.16.5.4", "192.168.1.1", "127.0.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "224.0.0.1"]) expect(isPrivateIP(ip), ip).toBe(true);
+    for (const ip of ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"]) expect(isPrivateIP(ip), ip).toBe(false);
+  });
+  it("redacts query and fragment", () => {
+    expect(redactUrl("https://a.example/p?token=secret#x")).toBe("https://a.example/p");
+  });
+});
+
+describe("browser egress decisions", () => {
+  const opts = { approvedDomains: approved, allowFixtures: true };
+  it("blocks private IP subresources and non-http schemes", async () => {
+    expect(await decide("http://127.0.0.1:8080/x", false, opts)).toMatchObject({ allow: false });
+    expect(await decide("https://169.254.169.254/latest", false, opts)).toMatchObject({ allow: false });
+    expect(await decide("https://[::1]/", false, opts)).toMatchObject({ allow: false });
+    expect(await decide("file:///etc/passwd", false, opts)).toMatchObject({ allow: false });
+    expect(await decide("ftp://x.org/", false, opts)).toMatchObject({ allow: false });
+  });
+  it("blocks navigation outside the allowlist and data: navigations", async () => {
+    expect(await decide("https://evil.com/", true, opts)).toMatchObject({ allow: false, reason: "navigation outside allowlist" });
+    expect(await decide("data:text/html,<script>1</script>", true, opts)).toMatchObject({ allow: false });
+  });
+  it("serves fixtures only when enabled", async () => {
+    expect(await decide("https://fixtures.wma.invalid/dev/a.html", true, opts)).toEqual({ fixture: "/dev/a.html" });
+    expect(await decide("https://fixtures.wma.invalid/dev/a.html", true, { ...opts, allowFixtures: false })).toMatchObject({ allow: false });
+  });
+});
+
+describe("tool argument validation", () => {
+  it("rejects forged/malformed refs and selectors", () => {
+    expect(TOOL_SCHEMAS.hide_elements.safeParse({ refs: ["body"], reason: "x" }).success).toBe(false);
+    expect(TOOL_SCHEMAS.hide_elements.safeParse({ refs: ["#main"], reason: "x" }).success).toBe(false);
+    expect(TOOL_SCHEMAS.hide_elements.safeParse({ refs: ["e_ab12_1"], reason: "x" }).success).toBe(true);
+    expect(TOOL_SCHEMAS.hide_elements.safeParse({ refs: Array(101).fill("e_ab12_1"), reason: "x" }).success).toBe(false);
+  });
+  it("rejects unsafe styles", () => {
+    const bad = [{ "background-color": "url(https://x/y.png)" }, { color: "red; position:fixed" }, { "font-size": "2px" }, { "font-size": "200px" }, { opacity: "0" }, { display: "none" }, { "font-family": "Comic Sans; } body { display:none" }, { "max-width": "10px" }];
+    for (const styles of bad) expect(TOOL_SCHEMAS.set_styles.safeParse({ refs: ["e_a_1"], styles }).success, JSON.stringify(styles)).toBe(false);
+    expect(TOOL_SCHEMAS.set_styles.safeParse({ refs: ["e_a_1"], styles: { "font-size": "18px", "line-height": "1.6" } }).success).toBe(true);
+  });
+  it("rejects deceptive free-text labels", () => {
+    for (const text of ["$0.01", "FREE", "Now 50% off", "Price: 3 USD", "BEST DEAL — $0.01", "<b>x</b>"]) {
+      expect(TOOL_SCHEMAS.add_labels.safeParse({ items: [{ ref: "e_a_1", text }] }).success, text).toBe(false);
+    }
+    expect(TOOL_SCHEMAS.add_labels.safeParse({ items: [{ ref: "e_a_1", text: "Vegetarian" }] }).success).toBe(true);
+  });
+  it("rejects extra keys (no smuggled arguments)", () => {
+    expect(TOOL_SCHEMAS.inspect_page.safeParse({ script: "alert(1)" }).success).toBe(false);
+  });
+});
+
+describe("filters treat unknown values conservatively", () => {
+  it("unknown never matches numeric comparisons", () => {
+    expect(matchesWhere(null, { field: "x", op: "gte", value: 100 })).toBe(false);
+    expect(matchesWhere("$145,000 per year", { field: "x", op: "gte", value: 100000 })).toBe(true);
+    expect(matchesWhere("$85,000 per year", { field: "x", op: "gte", value: 100000 })).toBe(false);
+    expect(matchesWhere("vegetarian", { field: "x", op: "contains", value: "Vegetarian" })).toBe(true);
+  });
+});
+
+describe("Parley provider", () => {
+  const env = { PARLEY_API_KEY: "k", PARLEY_BASE_URL: "https://api.parley.mit.edu/v1", PARLEY_MODEL: "m", PARLEY_API_STYLE: "openai" } as unknown as NodeJS.ProcessEnv;
+  it("fails closed and names missing variables without values", () => {
+    expect(() => parleyConfigFromEnv({} as unknown as NodeJS.ProcessEnv)).toThrow(/PARLEY_API_KEY, PARLEY_BASE_URL, PARLEY_MODEL, PARLEY_API_STYLE/);
+    expect(() => parleyConfigFromEnv({ ...env, PARLEY_BASE_URL: "https://evil.example/v1" })).toThrow(/mit\.edu/);
+    expect(() => parleyConfigFromEnv({ ...env, PARLEY_BASE_URL: "http://parley.mit.edu" })).toThrow(/https/);
+    expect(() => parleyConfigFromEnv({ ...env, PARLEY_API_STYLE: "grpc" })).toThrow(/PARLEY_API_STYLE/);
+    try {
+      parleyConfigFromEnv({ ...env, PARLEY_BASE_URL: "https://evil.example/v1" });
+    } catch (e) {
+      expect(String(e)).not.toContain("evil.example");
+    }
+  });
+  const mk = (status: number, body: unknown) => (async () => new Response(JSON.stringify(body), { status })) as unknown as typeof fetch;
+  const req = { system: "s", messages: [{ role: "user" as const, content: "hi" }], tools: [{ name: "inspect_page", description: "d", parameters: { type: "object" } }], signal: new AbortController().signal };
+  it("parses OpenAI-style tool calls and malformed args", async () => {
+    const p = new ParleyProvider(parleyConfigFromEnv(env), mk(200, { model: "m", choices: [{ message: { content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "inspect_page", arguments: "{}" } }, { id: "c2", type: "function", function: { name: "verify", arguments: "{bad" } }] } }], usage: { prompt_tokens: 5, completion_tokens: 2 } }));
+    const r = await p.complete(req);
+    expect(r.toolCalls[0]).toMatchObject({ id: "c1", name: "inspect_page", args: {} });
+    expect(r.toolCalls[1]!.argsError).toMatch(/JSON/);
+    expect(r.usage).toEqual({ inputTokens: 5, outputTokens: 2 });
+  });
+  it("parses Anthropic-style tool_use blocks and groups tool results", async () => {
+    let sent: any;
+    const f = (async (_u: string, init: RequestInit) => {
+      sent = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ model: "m", content: [{ type: "text", text: "ok" }, { type: "tool_use", id: "t1", name: "inspect_page", input: {} }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const p = new ParleyProvider(parleyConfigFromEnv({ ...env, PARLEY_API_STYLE: "anthropic" }), f);
+    const r = await p.complete({ ...req, messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "", toolCalls: [{ id: "a", name: "inspect_page", args: {} }, { id: "b", name: "find_elements", args: { query: "x" } }] }, { role: "tool", toolCallId: "a", name: "inspect_page", content: "{}" }, { role: "tool", toolCallId: "b", name: "find_elements", content: "{}" }] });
+    expect(r.toolCalls[0]).toMatchObject({ id: "t1", name: "inspect_page" });
+    expect(sent.messages[2].content.map((c: any) => c.tool_use_id)).toEqual(["a", "b"]);
+  });
+  it("maps 401/403/429/500 and bad bodies", async () => {
+    for (const [status, code] of [[401, "auth"], [403, "auth"], [429, "rate_limited"], [500, "unavailable"]] as const) {
+      const p = new ParleyProvider(parleyConfigFromEnv(env), mk(status, {}));
+      await expect(p.complete(req)).rejects.toMatchObject({ code });
+    }
+    const p = new ParleyProvider(parleyConfigFromEnv(env), mk(200, { nope: 1 }));
+    await expect(p.complete(req)).rejects.toBeInstanceOf(ProviderError);
+  });
+  it("times out", async () => {
+    const slow = ((_u: string, init: RequestInit) => new Promise((_r, rej) => init.signal?.addEventListener("abort", () => rej(new Error("aborted"))))) as unknown as typeof fetch;
+    const p = new ParleyProvider({ ...parleyConfigFromEnv(env), timeoutMs: 50 }, slow);
+    await expect(p.complete(req)).rejects.toMatchObject({ code: "timeout" });
+  });
+});

@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>LiveDeals — Olive oil</title>
+<style>.deal{border:1px solid #ccc;margin:6px;padding:8px}</style></head>
+<body><main><h1>Olive oil</h1><div id="deals"></div></main>
+<script>
+const data=[["Extra Virgin","500 ml","$8.99"],["Light Tasting","1 L","$11.49"],["Organic Cold Press","750 ml","$13.99"],["Value Tin","3 L","$24.99"]];
+function render(){const root=document.getElementById('deals');root.innerHTML='';for(const [n,s,p] of data){const d=document.createElement('div');d.className='deal';d.innerHTML='<h3></h3><span class="size"></span> <span class="price"></span>';d.querySelector('h3').textContent=n;d.querySelector('.size').textContent=s;d.querySelector('.price').textContent=p;root.appendChild(d);}}
+render();
+// Simulates a framework re-render: replaces all nodes every few seconds (same data).
+setInterval(render, 4000);
+</script></body></html>
