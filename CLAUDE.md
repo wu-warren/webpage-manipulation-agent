@@ -14,6 +14,7 @@ P1: repeated-item discovery, typed extraction, deterministic calculations, sorti
 P2 only after evals: persistent preferences, extension, richer accessibility tools, additional site support. Do not implement accounts, login automation, payments, arbitrary JS, bypassing bot controls or paywalls, remote server writes, fake screenshots, or cross-site personal data collection.
 
 ## Start here (coding agent)
+0. Read the "Handoff for the next agent" section of README.md first: current state, live infrastructure, priority queue. Update it before you finish (see its handoff protocol).
 1. Inspect repository, git status, existing dependencies, README and environment; preserve existing work. If empty, initialize a minimal Next.js App Router TypeScript project with npm and strict types. Read official Browserbase quickstart and current SDK docs before writing integration. Use a locked dependency set and Node runtime. Avoid an unnecessary framework or vector database.
 2. Read `knowledge/index.md`, then only relevant concepts. Check `knowledge/log.md` for decisions. Update knowledge after material changes; do not duplicate code documentation everywhere.
 3. Preserve the supplied `.env.example` and `.gitignore`, create a local `.env` from the template if absent, maintain the developer README, and add fixtures, and explicit acceptance criteria. Never read or print secret values. Run local mock mode first.

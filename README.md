@@ -34,6 +34,97 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | End-to-end eval with a real LLM | **Not run yet** (Parley now works). | See [Evaluation](#evaluation) |
 | **Any-public-site mode** (`APPROVED_DOMAINS=*`) | Implemented. URL and egress checks are unit-tested. The DNS-rebinding kill switch (`serverAddr` check) is **not tested**, because rebinding can't be simulated locally. | `tests/unit/security.test.ts` |
 
+## Handoff for the next agent
+
+> **If you are a coding agent picking up this project, read this section first, then `CLAUDE.md`, `knowledge/index.md` and `knowledge/log.md`.**
+>
+> **Before your session ends, you must update this section for the agent after you.** Follow the [handoff protocol](#handoff-protocol) at the end of this section.
+
+**Last updated:** 2026-12-03 by Claude Code (Opus 5.5), branch `agent-implementation`, which is merged into `main`.
+
+### Current state
+
+| Area | State |
+|---|---|
+| Agent and tools | Working. Deterministic DOM tools, auto-verification, rollback, undo, OKF export/import. Unit, browser and mock-eval tests pass (see Status table). |
+| Runtime model | MIT Parley `gpt-5.4-mini`, OpenAI-style, native tool calls. **Verified live:** a real run on `dev/grocery-a.html` ended `verified`. |
+| Public URL | `https://webpage-agent.ashyriver-c4e172e2.northcentralus.azurecontainerapps.io`. See "Deploy status" below. |
+| Deploy pipeline | Push to `main` → `.github/workflows/deploy-azure.yml`: test, then build, then push to ACR, then roll the Container App, then the health check. Teammates need GitHub write access only. |
+| Allowed sites | `APPROVED_DOMAINS=*` (any public https site), chosen by the project owner. See `knowledge/security/threat-model.md`. |
+| Interactive live browser | **Not implemented.** This is the top priority; spec below. |
+| Real-model evals | **Not run.** The blind set (`fixtures/blind`, B01–B08) has never been run or tuned against. |
+
+**Deploy status:** the first GitHub Actions deploy was in progress at handoff time. Check `gh run list -R wu-warren/webpage-manipulation-agent` and `curl <url>/api/health`. The health check should show `"ok":true` and an empty `missingConfig`.
+
+### Rules that matter most here
+
+- Never print, log or commit secrets.
+  - `.env` is local only.
+  - In production, the Parley key and signing secret are Azure Container App secrets (`parley-api-key`, `session-signing-secret`).
+  - GitHub holds **no** secrets, only OIDC variables.
+- Keep **max replicas = 1**. Sessions and browsers live in one process's memory; more replicas break sessions unless the store moves to Upstash.
+- Do not add model-authored JavaScript, selectors or HTML. All page edits go through the fixed runtime in `lib/runtime/page-runtime.src.ts`.
+- Never report eval numbers you did not run. Label post-fix reruns as no longer held-out.
+- Commit in small focused commits. Pushing to `main` **deploys to the public URL**, so run `npm run typecheck && npm run lint && npm test && npm run test:browser` first.
+
+### Priority work queue
+
+1. **Interactive live browser.** Users should see and drive the remote Chromium, not just screenshots.
+   - **Server:**
+     - Add a custom Node server (`server.ts`) that wraps Next.js and accepts WebSocket upgrades on `/api/session/:id/live`. Next route handlers cannot do WebSockets.
+     - Use the `ws` npm package.
+     - Check the owner cookie and Origin on upgrade.
+   - **Streaming:** CDP `Page.startScreencast` (JPEG) to the client. The client sends mouse, wheel and keyboard events, which are replayed with Playwright `page.mouse` / `page.keyboard`.
+   - **Input rules:**
+     - Block typing into password, credit-card and file inputs.
+     - Block form submission and downloads.
+     - Navigation goes through the existing egress guard (`lib/browser/guard.ts`).
+   - **Navigation by the user:**
+     - Invalidate the agent's element refs and reset the undo journal for the new document.
+     - Update the session URL after re-checking the URL policy.
+     - Tell the user that earlier edits are gone.
+   - **While an agent run is active:** pause user input (reuse the session lock).
+   - **Dockerfile / start script:** run the custom server instead of `next start`, still on port 7860.
+   - **Tests:** input forwarding, blocked password typing and form submits, navigation reset, input blocked during runs, ownership on the socket.
+   - **Owner decisions (proposed, not yet confirmed):**
+     - Block password typing and form submits.
+     - Navigating away drops agent edits.
+
+     Confirm with the owner if possible.
+2. **Real-model evals.**
+   - Run `npm run eval -- --set all` (held-out H01–H12 plus blind B01–B08). It costs MIT Parley credits, roughly cents to about $1.
+   - Record results in `evals/REPORT.md`: model, timestamp, pass counts, failure modes and whether rollback worked.
+   - Fix failures, rerun, and label the reruns as post-fix.
+3. **Red-team report** for the hackathon red-team day. Use `evals/REPORT.md` (template plus reproduction guide) and the security tests. Test against the deployed URL too.
+4. **Demo video script** (under 2 minutes). See [Demo walkthrough](#demo-walkthrough-under-2-minutes).
+5. **During grading:** `az containerapp update -g webpage-agent-rg -n webpage-agent --min-replicas 1` avoids cold starts, at the cost of extra credit. Set it back to 0 afterwards.
+6. **Housekeeping:** GitHub warns that `actions/checkout@v4`, `setup-node@v4` and `azure/login@v2` run on deprecated Node 20. Bump them when newer majors exist.
+
+### Infrastructure gotchas (already solved; don't relearn them)
+
+- **Region policy:** Azure for Students allows only swedencentral, canadacentral, norwayeast, belgiumcentral and northcentralus.
+- **No cloud builds:** ACR Tasks (`az acr build`) are blocked on student subscriptions. Images are built in GitHub Actions.
+- **Express environments:** `az containerapp env create` now makes "Express" environments, which do not support managed identity. The environment was created via ARM `PUT` with `environmentMode: WorkloadProfiles`.
+- **OIDC subject format:** GitHub OIDC subjects now include owner and repo IDs: `repo:wu-warren@129912809/webpage-manipulation-agent@1482686702:ref:refs/heads/main`. Both the old and new subject formats are registered on app `webpage-agent-github-deploy`.
+- **Hugging Face:** Docker Spaces need HF PRO, on organizations and personal accounts alike. That's why we are on Azure.
+- **Parley schemas:** Parley rejects tool schemas with a top-level `anyOf`. `flattenUnion` in `lib/agent/loop.ts` handles this. Keep the unit test.
+
+### Handoff protocol
+
+Before you finish, the agent after you must be able to continue from this section alone. **Do all of the following:**
+
+1. **Update this section:**
+   - the "Last updated" line: date, agent/model, branch;
+   - the Current state table;
+   - the Priority work queue: remove finished items, add new ones in priority order;
+   - Infrastructure gotchas: add anything that cost you time.
+2. **Append dated entries to `knowledge/log.md`** for decisions, fixes and verified results.
+3. **Record measured results only.**
+   - Mark anything untested as untested.
+   - Put eval numbers in `evals/REPORT.md` with their result files.
+4. **Commit and push** (pushing `main` deploys). Then confirm the deploy succeeded and `/api/health` is healthy, and write that status here.
+5. **Tell the next agent to do the same:** keep this protocol section, including this step, intact in your update.
+
 ## Quick start (local, offline)
 
 Prerequisites: Node.js ≥ 20.9 (developed on Node 26.8.1, npm 11.19) and macOS/Linux.
