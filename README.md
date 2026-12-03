@@ -7,6 +7,135 @@ The agent edits **your private copy** of the page in an isolated browser using t
 - **What people do today:** Open each product and compute $/oz on a calculator. Copy a course catalog into a spreadsheet. Squint past banners and popups.
 - **What this does instead:** Extracts the data once, computes deterministically, reshapes the page in place and proves the result. Each run takes seconds, the source facts stay intact, and the change can be undone.
 
+## Start here: new teammate setup (humans and coding agents)
+
+This section takes you from nothing to a working local copy and a deploy. It is written to be followed literally by a person or by a coding agent.
+
+> **Agent rules for this section**
+>
+> - **Never read, print, log or commit the contents of `.env`.** To check whether a variable is set, test it without showing it, e.g. `grep -q '^PARLEY_API_KEY=.' .env && echo set`.
+> - **Never ask the human to paste a key into chat.** Ask them to put it in `.env` themselves.
+> - **Do not push to `main` until all four test commands in step 6 pass.** Pushing to `main` deploys to the public URL.
+> - After setup, read **[Handoff for the next agent](#handoff-for-the-next-agent)**, then `CLAUDE.md`. Before you finish, update the handoff section (its protocol says how).
+
+### 0. Access you need (ask the project owner)
+
+| Access | Needed for | How to get it |
+|---|---|---|
+| **GitHub write access** to `wu-warren/webpage-manipulation-agent` | Pushing code. A push to `main` auto-deploys. | Send the owner your **GitHub username** (not email). Accept the invite at github.com/notifications. |
+| **Your own MIT Parley API key** | Real model runs on your machine | https://parley.mit.edu → Parley API. Use is billed to **your** MIT Parley credits. Not needed for offline mock mode. |
+| **Azure access** (optional) | Only for replacing the *deployed* Parley key or changing deployed settings | Owner grants it; see "Replacing the Parley API key" under [Deployment](#deployment). |
+
+You do **not** need Azure, Browserbase, Upstash, Hugging Face or Vercel accounts to develop or deploy.
+
+### 1. Install prerequisites
+
+- **Node.js ≥ 20.9** (22 LTS recommended; developed on 26.8) and npm.
+- **git.**
+- **macOS or Linux.** Windows: use WSL.
+
+```sh
+node --version   # must print v20.9 or later
+```
+
+### 2. Get the code
+
+```sh
+git clone https://github.com/wu-warren/webpage-manipulation-agent.git
+cd webpage-manipulation-agent
+npm ci                              # exact locked dependencies
+npx playwright install chromium     # local browser for dev and tests (~150 MB, one time)
+```
+
+### 3. Create `.env` (local secrets file; gitignored, never committed or deployed)
+
+```sh
+cp -n .env.example .env             # -n: never overwrite an existing .env
+```
+
+Then edit `.env`. The template already has working defaults; you only need to change these:
+
+| Variable | Set it to | Notes |
+|---|---|---|
+| `PARLEY_API_KEY` | your key | **The only value you must add** for real runs. Leave empty if using mock mode. |
+| `WMA_MOCK_MODEL` | empty, or `1` | `1` runs an offline scripted planner (labeled MOCK) with no key and no cost. Good for a first check. |
+| `APPROVED_DOMAINS` | keep, or `*` | Which real sites you can open locally. The deployed app uses `*` (any public https site). Built-in test pages always work. |
+
+Already correct in the template, so leave them:
+
+| Variable(s) | Value |
+|---|---|
+| `APP_MODE` | `local` |
+| `PARLEY_BASE_URL` | `https://parley.api.mit.edu/v1` |
+| `PARLEY_MODEL` | `gpt-5.4-mini` |
+| `PARLEY_API_STYLE` | `openai` |
+| `PARLEY_TOOL_MODE` | `native` |
+| Limits (`AGENT_*`, `RATE_LIMIT_*`, …) | defaults |
+
+Leave empty locally:
+- `PUBLIC_ORIGIN`
+- `SESSION_SIGNING_SECRET` (a random one is generated at startup)
+- `BROWSERBASE_*`, `UPSTASH_*` (unused unless `APP_MODE=production`)
+- `CHROMIUM_NO_SANDBOX`, `WMA_DISABLED`
+
+Agent check, which prints only set/empty:
+```sh
+for v in PARLEY_API_KEY PARLEY_BASE_URL PARLEY_MODEL PARLEY_API_STYLE WMA_MOCK_MODEL; do
+  grep -qE "^$v=.+" .env && echo "$v: set" || echo "$v: empty"; done
+```
+
+### 4. Check the model connection (skip in mock mode)
+
+```sh
+npx tsx scripts/parley-smoke.ts     # expect: [PASS] openai/native (completion, tool call, continuation)
+```
+
+This costs a fraction of a cent.
+- A 401 or 403 means the key is wrong.
+- A 404 means the base URL or API style is wrong.
+
+### 5. Run the app
+
+```sh
+npm run dev                         # then open http://localhost:3000
+```
+
+Pick **Fixture A** in the dropdown, click **Open**, then **Run** ("Add unit prices per oz and sort by best value"). Expect status `verified`, then try **Undo last**.
+
+The header badge shows `MIT Parley · gpt-5.4-mini` for real runs, or `MOCK planner` in mock mode.
+
+### 6. Before every push (all must pass)
+
+```sh
+npm run typecheck && npm run lint && npm test && npm run test:browser
+```
+
+### 7. Deploy = push to `main`
+
+- **Feature work:** work on a branch (`git switch -c <name>`), then open a pull request into `main` or merge it yourself.
+- **What happens on push:** every push to `main` runs `.github/workflows/deploy-azure.yml`:
+  1. tests
+  2. Docker build
+  3. Azure Container App rollout
+  4. health check
+- **Watch it:** `gh run list -R wu-warren/webpage-manipulation-agent` or the repo's **Actions** tab.
+- **Check the live app:**
+  ```sh
+  curl -s https://webpage-agent.ashyriver-c4e172e2.northcentralus.azurecontainerapps.io/api/health
+  # expect {"ok":true,"mode":"server","missingConfig":[]}
+  ```
+- **No secrets involved:** the deployed app has its own Parley key and settings in Azure. Your `.env` is never uploaded, and GitHub holds no secrets.
+
+### 8. Where to go next
+
+| You want to… | Read |
+|---|---|
+| Know the current state and what to build next | [Handoff for the next agent](#handoff-for-the-next-agent) |
+| Follow the project rules (security, no fabricated results) | `CLAUDE.md` |
+| Understand the design | [Architecture](#architecture), `knowledge/index.md` |
+| Change deployed settings or the deployed key | [Deployment](#deployment) |
+| Fix a local problem | [Troubleshooting](#troubleshooting) |
+
 ## Status at a glance
 
 Status labels:
