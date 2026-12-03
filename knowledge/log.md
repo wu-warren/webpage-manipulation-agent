@@ -1,6 +1,7 @@
 # Change history
 
 ## 2026-12-03
+* **Decision**: default runtime model switched to gpt-5.6-luna, the cheapest GPT-5.6 tier (~$0.20/$1.20 per 1M tokens per third-party pricing pages). Verified on 3 demo fixtures locally, then deployed via `az containerapp update --set-env-vars`.
 * **Verify**: Parley lists 48 models via GET /models. Full agent runs `verified` with claude-sonnet-5-5 and gpt-5.5 (in addition to gpt-5.4-mini); gemini-3.5-flash passed the smoke test.
 * **Fix**: OpenAI reasoning models (gpt-5.5) reject temperature=0/max_tokens. The provider now retries once with max_completion_tokens (remembered per model), and 400 errors include Parley's message.
 * **Verify**: first Azure deploy via GitHub Actions succeeded; public URL healthy. Real Parley runs verified on fixture A (11.9 s) and bbc.com (15.8 s); the metadata IP URL was refused. The OIDC subject needed GitHub's new ID-based format.

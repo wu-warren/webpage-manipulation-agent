@@ -59,7 +59,7 @@ Then edit `.env`. The template already has working defaults; you only need to ch
 |---|---|---|
 | `PARLEY_API_KEY` | your key | **The only value you must add** for real runs. Leave empty if using mock mode. |
 | `WMA_MOCK_MODEL` | empty, or `1` | `1` runs an offline scripted planner (labeled MOCK) with no key and no cost. Good for a first check. |
-| `PARLEY_MODEL` | keep `gpt-5.4-mini`, or another Parley model | See "Changing the model" under [Deployment](#deployment) to list models and test one first. |
+| `PARLEY_MODEL` | keep `gpt-5.6-luna` (cheapest GPT-5.6 tier), or another Parley model | See "Changing the model" under [Deployment](#deployment) to list models and test one first. |
 | `APPROVED_DOMAINS` | keep, or `*` | Which real sites you can open locally. The deployed app uses `*` (any public https site). Built-in test pages always work. |
 
 Already correct in the template, so leave them:
@@ -102,7 +102,7 @@ npm run dev                         # then open http://localhost:3000
 
 Pick **Fixture A** in the dropdown, click **Open**, then **Run** ("Add unit prices per oz and sort by best value"). Expect status `verified`, then try **Undo last**.
 
-The header badge shows `MIT Parley · gpt-5.4-mini` for real runs, or `MOCK planner` in mock mode.
+The header badge shows `MIT Parley · gpt-5.6-luna` (or your `PARLEY_MODEL`) for real runs, or `MOCK planner` in mock mode.
 
 ### 6. Before every push (all must pass)
 
@@ -176,7 +176,7 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | Area | State |
 |---|---|
 | Agent and tools | Working. Deterministic DOM tools, auto-verification, rollback, undo, OKF export/import. Unit, browser and mock-eval tests pass (see Status table). |
-| Runtime model | MIT Parley `gpt-5.4-mini`, OpenAI-style, native tool calls. **Verified live:** a real run on `dev/grocery-a.html` ended `verified`. |
+| Runtime model | MIT Parley `gpt-5.6-luna` (switched from `gpt-5.4-mini` on 2026-12-03 for cost), OpenAI-style, native tool calls. **Verified live:** a real run on `dev/grocery-a.html` ended `verified`. |
 | Public URL | `https://webpage-agent.ashyriver-c4e172e2.northcentralus.azurecontainerapps.io`. See "Deploy status" below. |
 | Deploy pipeline | Push to `main` → `.github/workflows/deploy-azure.yml`: test, then build, then push to ACR, then roll the Container App, then the health check. Teammates need GitHub write access only. |
 | Allowed sites | `APPROVED_DOMAINS=*` (any public https site), chosen by the project owner. See `knowledge/security/threat-model.md`. |
@@ -324,7 +324,7 @@ Dev helpers: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices p
 | `WMA_DISABLED` | no | `1` = global kill switch (503 on session/run) |
 | `PARLEY_API_KEY` | for real runs | MIT Parley key (from https://parley.mit.edu, "Parley API") |
 | `PARLEY_BASE_URL` | for real runs | `https://parley.api.mit.edu/v1` (verified). Must be `https://…mit.edu`. |
-| `PARLEY_MODEL` | for real runs | e.g. `gpt-5.4-mini` (verified) |
+| `PARLEY_MODEL` | for real runs | Default `gpt-5.6-luna`. Any Parley model ID; see "Changing the model". |
 | `PARLEY_API_STYLE` | for real runs | `openai` (POST `{base}/chat/completions`, Bearer auth, function tools) or `anthropic` (POST `{base}/v1/messages`, `x-api-key`, `tool_use`). **Set whatever the Parley docs specify. Nothing is assumed.** |
 | `PARLEY_TOOL_MODE` | no | `native` (default) or `json`. `json` is a strict JSON-action fallback for endpoints without tool calling: one `{"tool","args"}` object per reply, allowlisted names, zod-validated arguments. |
 | `PARLEY_TIMEOUT_MS` | no | Per-request timeout (default 45000) |
@@ -587,7 +587,8 @@ PARLEY_MODEL=<model-id> npx tsx scripts/debug-run.ts dev/grocery-a.html "Add uni
 
 | Model | Result |
 |---|---|
-| `gpt-5.4-mini` | `verified` (current default) |
+| `gpt-5.6-luna` | **Current default** (deployed 2026-12-03). `verified` on all 3 demo tasks: unit prices (fixture A), article cleanup, course table. |
+| `gpt-5.4-mini` | `verified` (previous default; the first live checks on the public URL used it) |
 | `claude-sonnet-5-5` | `verified` |
 | `gpt-5.5` | `verified` (after the reasoning-parameter fix) |
 | `gemini-3.5-flash` | Smoke test passed; full agent run not tried |
