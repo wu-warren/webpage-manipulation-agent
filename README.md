@@ -28,7 +28,7 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | UI: screenshot preview, streaming trace, verification, undo, export/import | Verified manually (local mode, mock planner) | Smoke test |
 | **MIT Parley runtime model** | **Verified live** (2026-12-03): `https://parley.api.mit.edu/v1`, `gpt-5.4-mini`, OpenAI style, native tool calls. A real run on fixture A (unit prices + sort) ended `verified`. The Anthropic style returns 404 on Parley. | `scripts/parley-smoke.ts --probe`, `scripts/debug-run.ts` |
 | **Single-server mode** (`APP_MODE=server`: one always-on container with in-process Chromium; no Browserbase or Redis needed) | Verified locally (`next start` with server settings). The Docker image itself is not built yet (no Docker on the dev machine). | Curl smoke test; capacity and sweeper browser test |
-| **Hugging Face Spaces deploy** (free) | See [Deployment](#deployment) for the current state. Pushes to `main` deploy automatically via GitHub Actions. | `.github/workflows/deploy-hf-space.yml` |
+| **Azure Container Apps deploy** (free via Azure for Students) | Infrastructure created. The first deploy runs via GitHub Actions on push to `main`. | `.github/workflows/deploy-azure.yml`, [Deployment](#deployment) |
 | **Browserbase remote browser** (optional, paid) | **Implemented, not verified.** No credentials. | Code only (`lib/browser/browserbase.ts`) |
 | **Upstash Redis store** (needed only for multi-instance/Vercel) | **Implemented, not verified.** | Code only (`lib/store/redis.ts`) |
 | End-to-end eval with a real LLM | **Not run yet** (Parley now works). | See [Evaluation](#evaluation) |
@@ -63,7 +63,6 @@ Pick a fixture from the dropdown, then press **Open** and **Run**.
 | `npm run dev` | Next.js dev server |
 | `npm run build` / `npm start` | Production build / server |
 | `npm run start:server` | Production server bound to `0.0.0.0:${PORT:-7860}` (container entrypoint) |
-| `scripts/deploy-hf-space.sh <owner>/<space>` | Uploads committed HEAD to a Hugging Face Space (needs `hf auth login` or `HF_TOKEN`) |
 | `npm run typecheck` | `tsc --noEmit` (strict) |
 | `npm run lint` | ESLint (next config) |
 | `npm test` | Unit tests (vitest): units, OKF, security, Parley provider with mocked HTTP |
@@ -291,40 +290,46 @@ Details and the failure taxonomy are in [evals/REPORT.md](evals/REPORT.md). Resu
 
 ## Deployment
 
-Not deployed yet.
+### Option A (current): Azure Container Apps, single server, deployed from GitHub
 
-### Option A (recommended, free): Hugging Face Spaces, single server
+One container runs Next.js and Chromium (`APP_MODE=server`). No Browserbase or Upstash is needed.
 
-One always-on container runs Next.js and Chromium (`APP_MODE=server`). No Browserbase or Upstash is needed.
+- **Hosting:** Azure for Students. The $100 credit needs no card, so nothing can be billed.
+- **Live app:** `https://webpage-agent.ashyriver-c4e172e2.northcentralus.azurecontainerapps.io`. Check the Status table for whether it has been verified.
 
-**Team workflow:** push or merge to `main` on GitHub. `.github/workflows/deploy-hf-space.yml` then uploads that commit to the Space and the Space rebuilds. Teammates need GitHub access only, not Hugging Face access.
+**Team workflow:**
 
-1. Create the Space on a **personal** HF account, not an organization. As of 2026-12-03, Docker Spaces on free CPU need a paid Team/Enterprise plan when owned by an organization. Use `hf repos create <user>/<space> --type space --sdk docker --public`, or the web UI (SDK **Docker**, hardware **CPU basic**).
-2. In the Space → **Settings → Variables and secrets**, add:
-   - **Secrets:** `PARLEY_API_KEY` and `SESSION_SIGNING_SECRET` (`openssl rand -hex 32`)
-   - **Variables:**
-     - `PARLEY_BASE_URL`, `PARLEY_MODEL`, `PARLEY_API_STYLE`, and `PARLEY_TOOL_MODE` if needed
-     - `PUBLIC_ORIGIN=https://<user>-<space>.hf.space`
-     - `APPROVED_DOMAINS`
-     - optional limits (`RATE_LIMIT_RUNS_PER_HOUR`, `GLOBAL_RUNS_PER_DAY`, `MAX_BROWSER_SESSIONS`)
-   - The Dockerfile already sets `APP_MODE=server`. Never set `WMA_MOCK_MODEL`.
-3. Connect GitHub to the Space. In the GitHub repo → **Settings → Secrets and variables → Actions**, add:
-   - secret `HF_TOKEN`: a **fine-grained** HF token with write access to this Space only
-   - variable `HF_SPACE`: for example `wuwarren/webpage-agent`
+1. Push or merge to `main`.
+2. `.github/workflows/deploy-azure.yml` runs typecheck, lint and unit tests.
+3. It then builds the image on GitHub's runner and pushes it to Azure Container Registry.
+4. It rolls the Container App to the new image and checks `/api/health`.
 
-   To deploy by hand instead, run `scripts/deploy-hf-space.sh <user>/<space>`. Both paths upload the **committed** tree only (`git archive HEAD`, so `.env` cannot leak) and add the Space README header.
-4. Wait for the build (several minutes: Chromium + Next.js), then open **`https://<user>-<space>.hf.space` directly**.
-   - The embedded view on huggingface.co stays blank on purpose: the app forbids framing, and its SameSite=Strict cookie isn't sent inside a third-party frame.
-   - Check `/api/health`: `missingConfig` should be empty.
-5. Smoke test from a clean browser: open a fixture, run, undo, export; try a disallowed URL.
+Teammates need **GitHub write access only**. They need no Azure account and no secrets. GitHub logs in to Azure with OIDC, a federated credential bound to this repo's `main` branch, and the deploy identity has rights only on resource group `webpage-agent-rg`.
 
-Limits of this option:
+**What exists (created 2026-12-03, subscription "Azure for Students"):**
 
-- It is a single instance with in-memory sessions. A restart or sleep drops sessions, and users simply reopen the page.
-- Free Spaces sleep after a period of no traffic, so the first visit then waits for a cold start.
-- Do not scale it to more than one replica without switching to Upstash.
+| Resource | Name | Notes |
+|---|---|---|
+| Resource group | `webpage-agent-rg` | Region policy for student subscriptions allows only swedencentral, canadacentral, norwayeast, belgiumcentral and northcentralus |
+| Container registry (Basic, about $5/month of credit) | `wmaagent647ffe` | ACR Tasks (cloud builds) are blocked on student subscriptions, so images are built in GitHub Actions |
+| Container Apps environment | `webpage-agent-env` | Must be `WorkloadProfiles` mode. The CLI now creates "Express" environments, which do not support managed identity. Created with an ARM `PUT` setting `environmentMode: WorkloadProfiles`. |
+| Container App | `webpage-agent` | 1 vCPU / 2 GiB, min 0 and max 1 replica (scales to zero when idle; the first request waits for a cold start), system identity with AcrPull, secrets `parley-api-key` and `session-signing-secret` |
+| Entra app registration | `webpage-agent-github-deploy` | Federated credential `repo:wu-warren/webpage-manipulation-agent:ref:refs/heads/main`; roles Contributor (resource group) and AcrPush (registry) |
 
-The same Dockerfile works on Render, Railway, Fly.io or a VM. Set `PORT` if the host requires another port.
+**GitHub repo variables** (not secrets; OIDC needs none): `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZ_RG`, `AZ_APP`, `ACR_NAME`.
+
+**Changing runtime config:**
+- Settings: `az containerapp update -g webpage-agent-rg -n webpage-agent --set-env-vars KEY=value`
+- Secrets: `az containerapp secret set ...`, then restart the revision.
+
+**Limits of this option:**
+- It is a single instance with in-memory sessions. Scale-to-zero or a restart drops sessions, and users simply reopen the page.
+- Set `--min-replicas 1` during grading to avoid cold starts. That uses more credit.
+- Do not raise max replicas above 1 without switching the store to Upstash.
+
+**Tear down everything:** `az group delete -n webpage-agent-rg`, then `az ad app delete --id <AZURE_CLIENT_ID>`.
+
+The Dockerfile works on any container host. Set `PORT` if the host requires another port.
 
 ### Option B: Vercel + Browserbase + Upstash (paid browser)
 
@@ -381,7 +386,7 @@ The local adapter refuses to run on Vercel. Browser binaries are never bundled.
 ## Next steps (highest value first)
 
 1. Configure Parley, run `npm run eval -- --set all`, and record the baseline in `evals/REPORT.md`.
-2. Deploy to Hugging Face Spaces (Option A) and run the smoke test from a clean browser.
+2. Verify the Azure deployment (Option A) from a clean browser, then add the interactive live browser.
 3. Fix the failure modes found by the real-model eval, then re-run, labeling post-fix runs as not held-out.
 
 ## References

@@ -1,0 +1,60 @@
+# Every push to main: test, build the Docker image, push it to Azure Container Registry, roll the
+# Container App to it, then smoke-test /api/health.
+# Azure login uses OIDC (federated credential for this repo's main branch): no Azure password is stored
+# in GitHub. The deploy identity can only touch resource group AZ_RG.
+# Repo variables (Settings → Secrets and variables → Actions → Variables):
+#   AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, AZ_RG, AZ_APP, ACR_NAME
+# Runtime secrets (Parley key, signing secret) live in the Container App, never in GitHub.
+name: Deploy to Azure
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: deploy-azure
+  cancel-in-progress: false
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    if: ${{ vars.AZURE_CLIENT_ID != '' }}
+    env:
+      IMAGE: ${{ vars.ACR_NAME }}.azurecr.io/webpage-agent:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Build and push image
+        run: |
+          az acr login --name "${{ vars.ACR_NAME }}"
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+      - name: Roll out
+        run: az containerapp update -g "${{ vars.AZ_RG }}" -n "${{ vars.AZ_APP }}" --image "$IMAGE" -o none
+      - name: Smoke test
+        run: |
+          FQDN=$(az containerapp show -g "${{ vars.AZ_RG }}" -n "${{ vars.AZ_APP }}" --query properties.configuration.ingress.fqdn -o tsv)
+          for i in $(seq 1 30); do
+            body=$(curl -fsS "https://$FQDN/api/health" || true)
+            echo "$body" | grep -q '"ok":true' && echo "$body" && exit 0
+            sleep 10
+          done
+          echo "health check failed"; exit 1

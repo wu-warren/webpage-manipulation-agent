@@ -1,6 +1,7 @@
 # Change history
 
 ## 2026-12-03
+* **Decision**: HF now requires PRO for any Docker Space (personal accounts too), so hosting moved to Azure Container Apps on Azure for Students ($100, no card). GitHub Actions builds the image (ACR Tasks are blocked on student subscriptions) and deploys via OIDC. The environment must be WorkloadProfiles mode, because Express lacks managed identity. The HF workflow was removed.
 * **Decision**: HF org-owned Docker Spaces need a paid plan, so the Space is on a personal account (wuwarren). Teammates deploy by pushing to GitHub `main`; a GitHub Action uploads HEAD to the Space (`scripts/deploy-hf-space.sh`).
 * **Verify**: Parley live: https://parley.api.mit.edu/v1, gpt-5.4-mini, OpenAI chat/completions with native tools (anthropic style 404s).
 * **Fix**: union tool schemas (add_labels, reorder_group, filter_group) emitted top-level anyOf, which Parley/OpenAI reject (HTTP 400). They are now flattened to one object, and zod still validates the exact union.
