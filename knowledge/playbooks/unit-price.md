@@ -4,20 +4,14 @@ title: Unit-price comparison
 description: Add normalized unit prices and compare repeated product records.
 tags: [shopping, comparison, repeated-elements, calculation, unit-price]
 x-wma-status: implemented
-x-wma-recipe-version: "2"
+x-wma-recipe-version: "3"
 x-wma-intent: unit_price
 x-wma-requires: [repeated_group, price, quantity]
 x-wma-steps:
   - tool: find_repeated_groups
     purpose: pick the group with the highest price coverage (product cards, rows or list items)
-  - tool: extract_records
-    purpose: "fields: title (title), price (price), quantity (quantity), link (link)"
-  - tool: calculate_unit_prices
-    purpose: targetUnit from the user's words (oz, lb, 100g, fl oz, unit) or auto
-  - tool: add_labels
-    purpose: use calcId so labels are computed, never typed by the model
-  - tool: reorder_group
-    purpose: calcId, direction asc, only if the user asked to rank or sort; unrankable items go last
+  - tool: compare_unit_prices
+    purpose: "one verified call: targetUnit from the user's words (oz, lb, 100g, fl oz, unit) or auto; sort=true only if the user asked to rank; output=table if the page re-renders"
 ---
 
 # Preconditions

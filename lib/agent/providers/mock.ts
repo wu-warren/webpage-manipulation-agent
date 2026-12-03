@@ -114,10 +114,21 @@ export class MockScriptedProvider implements ModelProvider {
     }
 
     // group-based intents
+    // stale refs (page re-rendered): re-discover groups, at most twice
+    if (last && !last.ok && last.error?.code === "stale_ref" && n("find_repeated_groups") < 3) return call("find_repeated_groups", {});
     if (n("find_repeated_groups") === 0) return call("find_repeated_groups", {});
-    const groups = results(req.messages, "find_repeated_groups")[0]?.data?.groups ?? [];
+    const groups = results(req.messages, "find_repeated_groups").at(-1)?.data?.groups ?? [];
     const pick = intent === "unit_price" ? [...groups].sort((a: any, b: any) => b.coverage.price - a.coverage.price || b.itemCount - a.itemCount)[0] : groups[0];
     if (!pick) return finish("cannot_do", "No repeated items (cards, rows or list entries) found on this page.");
+
+    if (intent === "unit_price" && !/step by step/.test(s)) {
+      const lastCompare = results(req.messages, "compare_unit_prices").at(-1);
+      if (!lastCompare || (!lastCompare.ok && lastCompare.error?.code === "stale_ref" && n("compare_unit_prices") < 3))
+        return call("compare_unit_prices", { groupRef: pick.groupRef, targetUnit: target(s), sort: /sort|rank|order|cheapest|best/.test(s), output: /table/.test(s) ? "table" : "labels" });
+      if (!lastCompare.ok) return finish("cannot_do", `Unit-price comparison failed: ${lastCompare.error?.message}`);
+      const d = lastCompare.data;
+      return finish("done", `Added ${d.summary}; ${d.rankedCount} ranked, ${d.unrankable.length} not comparable.`);
+    }
 
     if (n("extract_records") === 0) {
       const fields =
@@ -128,7 +139,7 @@ export class MockScriptedProvider implements ModelProvider {
             : [{ name: "title", kind: "title" }, { name: "text", kind: "text" }];
       return call("extract_records", { groupRef: pick.groupRef, fields });
     }
-    const ds = results(req.messages, "extract_records")[0]?.data;
+    const ds = results(req.messages, "extract_records").at(-1)?.data;
     if (!ds) return finish("cannot_do", "Extraction failed.");
 
     if (intent === "unit_price") {

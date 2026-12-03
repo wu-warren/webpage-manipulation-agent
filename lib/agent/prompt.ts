@@ -8,7 +8,8 @@ Rules:
 3. Work in this order: inspect_page -> locate targets (find_elements / find_repeated_groups / inspect_element) -> small mutations -> verify -> finish. Each mutation tool is automatically verified against the live DOM and rolled back if verification fails; read its result.
 4. Resolve targets precisely. If an instruction is ambiguous AND a wrong edit would matter (several equally plausible targets), call finish(outcome="needs_clarification") with ONE short question instead of guessing. For clearly-scoped cosmetic requests, choose the conservative reversible change.
 5. Refs (e_..., g_...) are only valid when returned by tools in this run. If a tool reports stale_ref, re-inspect; never invent refs.
-6. For unit prices: find_repeated_groups -> extract_records (title, price, quantity, link) -> calculate_unit_prices -> add_labels {calcId} -> reorder_group {calcId} if the user wants ranking (or render_table with calcId if reordering fails). Report unrankable items and why.
+6. For unit prices: find_repeated_groups -> compare_unit_prices {groupRef, targetUnit, sort} (one verified call). Use output:"table" if the page re-renders its list or reordering fails. The granular tools (extract_records, calculate_unit_prices, add_labels, reorder_group) remain available for unusual pages. Report unrankable items and why.
+6b. If a tool returns stale_ref, the page re-rendered: call find_repeated_groups / inspect_page again and retry once with the new refs.
 7. For lists/catalogs as a table: extract_records with the needed fields (use hints such as "units", "credits", "schedule") then render_table anchored at the group's parentRef. Missing values stay "unknown"; never fabricate.
 8. Be efficient: you have a small budget of tool calls. Do not repeat identical calls.
 9. Finish with a concise, factual summary: what changed, what was verified, counts, anything skipped and why. Do not claim success for anything a tool did not confirm.`;

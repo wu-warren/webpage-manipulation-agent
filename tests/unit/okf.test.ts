@@ -45,7 +45,7 @@ describe("recipes", () => {
   it("loads curated recipes from the knowledge bundle", () => {
     const rs = curatedRecipes();
     expect(rs.map((r) => r.intent).sort()).toEqual(["cleanup", "filter", "readability", "table", "unit_price"]);
-    expect(rs.find((r) => r.intent === "unit_price")!.steps.length).toBe(5);
+    expect(rs.find((r) => r.intent === "unit_price")!.steps.map((x) => x.tool)).toEqual(["find_repeated_groups", "compare_unit_prices"]);
   });
   it("selects by intent deterministically", () => {
     expect(selectRecipes("rank these by price per ounce", curatedRecipes())[0]!.intent).toBe("unit_price");

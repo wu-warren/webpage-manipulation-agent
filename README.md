@@ -71,6 +71,10 @@ Pick a fixture from the dropdown, then press **Open** and **Run**.
 | `npm run eval -- --set all` | Held-out + blind eval with the configured Parley model (real end-to-end evidence) |
 | `npm run eval -- --case H03-rank-oz` | Run a single case |
 
+Live Parley check (after filling `.env`): `npx tsx scripts/parley-smoke.ts`. It tests auth, a completion, a tool call and tool-result continuation. Add `--probe` to also try the other wire format and tool mode.
+
+Real-page probe (read-only tools plus one reversible style edit and undo): `npx tsx scripts/probe-real.ts https://en.wikipedia.org/wiki/Coffee`.
+
 Dev helpers: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices per oz" [--mock]` and `npx tsx scripts/debug-tools.ts heldout/shop-oz.html`.
 
 ## Configuration (`.env`, server-only)
@@ -111,7 +115,7 @@ The Parley docs (https://parley-docs.mit.edu) need an MIT login, so the implemen
    - the model ID
    - whether native tool calling is supported
 2. Fill the four `PARLEY_*` variables, and unset `WMA_MOCK_MODEL`.
-3. Smoke test: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices per oz and sort by best value"`. A `parley:<model>` status line means a real round trip worked.
+3. Run `npx tsx scripts/parley-smoke.ts --probe`. It reports which wire format and tool mode work. Then run `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices per oz and sort by best value"`.
    - 401/403: wrong key or auth style.
    - 404: wrong base URL or wire format.
    - 429: Parley budget.
@@ -190,6 +194,7 @@ All routes check ownership via the signed cookie (404 for missing or foreign ses
 | `find_repeated_groups` | Sibling signature clustering + field coverage (price, quantity, link, heading, code) |
 | `extract_records` | Field kinds: `title`, `price` (text-node level, ignores struck-through prices, flags ambiguity), `quantity`, `link`, `code`, `text`/`number` with a semantic hint (`Units: 6`, `<dt>Credits</dt><dd>12</dd>`). Missing values are null. |
 | `calculate_unit_prices` | Integer micro-unit prices. Mass→g, volume→ml, count. Multipacks. Rejects ranges, zero values, conflicting quantities, oz vs fl oz mismatches and mixed currencies. Sorts by unrounded value. |
+| `compare_unit_prices` | **Composite, preferred.** Extract → compute → labels (or comparison table) → optional best-value sort, in one verified call. There is no model round-trip between extraction and mutation, so pages that re-render have no window to invalidate refs. It also means fewer tool calls and less cost. |
 | `hide_elements` | All-or-nothing. Main content (and any element holding >50% of page text) is hard-protected. Nav, h1 and form areas need `userExplicitlyRequested`; overlays with forms are allowed. |
 | `set_styles` | Typed allowlist (font, spacing, colors, max-width…). No `url()`, `display`, `opacity` or positioning. Rolled back if contrast drops below 4.5:1 or fonts go below 10px. |
 | `add_labels` | `{calcId}` for computed labels, or bounded free text (no prices or discounts). Created with `textContent` and visibly marked as agent-added. |
@@ -361,7 +366,7 @@ The local adapter refuses to run on Vercel. Browser binaries are never bundled.
 - Server mode is single-instance by design: in-memory sessions, and a restart drops them.
 - In the Docker image, Chromium runs without its own sandbox (`CHROMIUM_NO_SANDBOX=1`). Isolation relies on the container plus the egress guard.
 - Main frame only. Iframes and shadow DOM are reported as unsupported.
-- Pages that continuously re-render (React lists, timers) can overwrite edits. This is detected and reported, not fought.
+- Pages that continuously re-render (React lists, timers) can overwrite in-list edits. The end-of-run check detects this, rolls back and suggests the table output. A table sits outside the redrawn list and survives; this is tested with a simulated 1.5 s/round model in `tests/browser/slow-model.test.ts`.
 - European decimal commas (`2,49 €`) are not parsed as prices; those items are reported unrankable.
 - The in-page runtime is reachable by page scripts that enumerate `window` properties. The secret key name prevents collisions, not a determined hostile page. Page JS already controls its own DOM, and verification reads the DOM independently.
 - The MOCK planner understands only a few phrasings. It exists for offline development and must not be presented as the agent.

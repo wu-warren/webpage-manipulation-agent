@@ -26,7 +26,7 @@ describe("agent loop (mock planner)", () => {
   it("unit prices: labels and sorts grocery cards", async () => {
     const { summary } = await run("dev/grocery-a.html", "Add unit prices per oz and sort by best value");
     expect(summary.status).toBe("verified");
-    expect(summary.steps.map((s) => s.tool)).toEqual(["add_labels", "reorder_group"]);
+    expect(summary.steps.map((s) => s.tool)).toEqual(["add_labels", "reorder_group"]); // via compare_unit_prices
     const titles = await adapter.withPage(handle, (p) => p.$$eval(".product-card h3", (els) => els.map((e) => e.textContent)));
     expect(titles[0]).toBe("Dark Roast Value Can"); // 19.49/32oz = 0.609
     expect(titles[1]).toBe("Espresso Roast"); // 11.49/16 = 0.718

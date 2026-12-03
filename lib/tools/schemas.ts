@@ -96,6 +96,14 @@ export const TOOL_SCHEMAS = {
       targetUnit: z.enum(["auto", ...(Object.keys(TARGET_UNITS) as [string, ...string[]])]),
     })
     .strict(),
+  compare_unit_prices: z
+    .object({
+      groupRef: GroupRef,
+      targetUnit: z.enum(["auto", ...(Object.keys(TARGET_UNITS) as [string, ...string[]])]),
+      sort: z.boolean().describe("reorder items best value first"),
+      output: z.enum(["labels", "table"]).default("labels").describe("table = agent-built comparison table next to the list (use if the page re-renders)"),
+    })
+    .strict(),
   hide_elements: z
     .object({
       refs: z.array(Ref).min(1).max(100),
@@ -142,7 +150,7 @@ export const TOOL_SCHEMAS = {
 
 export type ToolName = keyof typeof TOOL_SCHEMAS;
 export const TOOL_NAMES = Object.keys(TOOL_SCHEMAS) as ToolName[];
-export const MUTATING: ReadonlySet<ToolName> = new Set(["hide_elements", "set_styles", "add_labels", "reorder_group", "filter_group", "render_table"]);
+export const MUTATING: ReadonlySet<ToolName> = new Set(["compare_unit_prices", "hide_elements", "set_styles", "add_labels", "reorder_group", "filter_group", "render_table"]);
 
 export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   inspect_page: "Summarize the live page: title, main content, landmarks, headings, distraction candidates (fixed/sticky/ads/popups), top repeated groups. Start here.",
@@ -151,6 +159,8 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   find_repeated_groups: "Find repeated sibling structures (product cards, list rows, course entries). Returns groupRef, itemRefs, field coverage and samples.",
   extract_records: "Extract typed fields from every item of a group into a server-side dataset. kinds: title, price, quantity, link, code, text/number (with hint, e.g. 'units', 'credits', 'schedule'). Missing values stay null.",
   calculate_unit_prices: "Deterministically compute unit prices from a dataset (price/quantity fields). Incompatible units, ranges, missing and ambiguous values are reported unrankable, never guessed.",
+  compare_unit_prices:
+    "One-shot unit-price comparison for a product group: extracts title/price/quantity/link, computes unit prices deterministically, adds computed labels (or a comparison table) and optionally sorts best value first — all verified. Preferred over calling the individual steps.",
   hide_elements: "Hide elements (reversible). Main content is always protected; navigation, h1 and form areas need userExplicitlyRequested=true. All-or-nothing.",
   set_styles: "Apply allowlisted presentation styles (font, spacing, colors, max-width). Guarded: contrast must stay >= 4.5:1 and fonts >= 10px or the change is rolled back.",
   add_labels: "Add visible agent-marked labels. Use {calcId} for computed unit prices. Free-text labels may not state prices/discounts. Never changes original text.",

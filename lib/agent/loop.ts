@@ -163,14 +163,13 @@ export async function runAgent(opts: {
       }
       const started = Date.now();
       emit({ type: "tool_started", at: started, name: tc.name, args: sanitizeArgsForTrace(tc.args) });
+      const vBefore = state.verifications.length;
       const r = tc.argsError ? { ok: false, error: { code: "invalid_args", message: tc.argsError } } : await exec.execute(tc.name, tc.args);
       const ms = Date.now() - started;
       toolCalls.push({ name: tc.name, ok: r.ok, ms, ...(r.ok ? {} : { error: r.error?.code }) });
       emit({ type: "tool_result", at: Date.now(), name: tc.name, ok: r.ok, ms, summary: summarizeResult(tc.name, r), mutating: isMutating(tc.name) });
-      if (isMutating(tc.name) || tc.name === "verify") {
-        const vs = state.verifications.slice(-12).filter((v) => v.tool === tc.name);
-        if (vs.length) emit({ type: "verification", at: Date.now(), tool: tc.name, results: vs.map((v) => ({ assertion: v.assertion, pass: v.pass, expected: v.expected, actual: v.actual })) });
-      }
+      const vs = state.verifications.slice(vBefore, vBefore + 40);
+      if (vs.length) emit({ type: "verification", at: Date.now(), tool: tc.name, results: vs.map((v) => ({ assertion: `${v.tool !== tc.name ? v.tool + ": " : ""}${v.assertion}`, pass: v.pass, expected: v.expected, actual: v.actual })) });
       if (!r.ok && r.error?.code === "verification_failed") {
         repairs++;
         if (repairs > limits.maxRepairs) {
@@ -207,7 +206,9 @@ export async function runAgent(opts: {
       rolledBack = u.ok;
     }
     status = "failed";
-    message = `${stopReason || "changes did not persist"}. ${rolledBack ? "All changes from this run were rolled back." : "Rollback could not be confirmed; use Reset."}${message ? " " + message : ""}`;
+    const why = !intact && finish ? "The page re-rendered and removed changes after they were verified (common on pages that refresh their lists)" : stopReason || "changes did not persist";
+    const tip = !intact ? " Tip: ask for the result as a table — an agent-built table sits outside the list the site keeps redrawing." : "";
+    message = `${why}. ${rolledBack ? "Remaining changes from this run were rolled back." : "Rollback could not be confirmed; use Reset."}${tip}${message ? " Details: " + message : ""}`;
     state.steps = [];
   } else if (!finish) {
     status = "failed";

@@ -16,7 +16,7 @@ export interface Recipe {
   frontmatter: Frontmatter;
 }
 
-const KNOWN_TOOLS = new Set(["inspect_page", "find_elements", "inspect_element", "find_repeated_groups", "extract_records", "calculate_unit_prices", "hide_elements", "set_styles", "add_labels", "reorder_group", "filter_group", "render_table", "verify"]);
+const KNOWN_TOOLS = new Set(["compare_unit_prices", "inspect_page", "find_elements", "inspect_element", "find_repeated_groups", "extract_records", "calculate_unit_prices", "hide_elements", "set_styles", "add_labels", "reorder_group", "filter_group", "render_table", "verify"]);
 const s = (v: unknown, max: number) => (typeof v === "string" ? v.replace(/[\u0000-\u001f<>]/g, " ").trim().slice(0, max) : "");
 
 export function recipeFromMarkdown(path: string, text: string, origin: Recipe["origin"]): { ok: true; recipe: Recipe } | { ok: false; error: string } {

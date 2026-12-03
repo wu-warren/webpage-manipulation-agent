@@ -170,6 +170,40 @@ export class ToolExecutor {
         };
       }
 
+      case "compare_unit_prices": {
+        // Composite: runs the granular steps back-to-back inside one tool call so a re-rendering page has
+        // no model round-trip window to invalidate refs between extraction and mutation.
+        const fields = [{ name: "title", kind: "title" }, { name: "price", kind: "price" }, { name: "quantity", kind: "quantity" }, { name: "link", kind: "link" }];
+        const ex = await this.dispatch("extract_records", { groupRef: a.groupRef, fields });
+        if (!ex.ok) return ex;
+        const datasetId = (ex.data as any).datasetId as string;
+        const calc = await this.dispatch("calculate_unit_prices", { datasetId, targetUnit: a.targetUnit });
+        if (!calc.ok) return calc;
+        const cd = calc.data as any;
+        const done: string[] = [];
+        if (a.output === "table") {
+          const parentRef = await this.groupParentRef(a.groupRef);
+          if (!parentRef) return err("stale_ref", "Group changed; call find_repeated_groups again");
+          const t = await this.dispatch("render_table", { datasetId, calcId: cd.calcId, anchorRef: parentRef, position: "before", caption: `Unit price comparison (per ${cd.targetUnit})`, columns: [{ field: "title", label: "Product" }, { field: "quantity", label: "Size" }, { field: "price", label: "Price" }] });
+          if (!t.ok) return t;
+          done.push(`table with ${(t.data as any).rows} rows`);
+        } else {
+          const l = await this.dispatch("add_labels", { calcId: cd.calcId });
+          if (!l.ok) return l;
+          done.push(`${cd.rows.length} labels`);
+          if (a.sort && cd.rankedCount > 1) {
+            const r = await this.dispatch("reorder_group", { groupRef: a.groupRef, calcId: cd.calcId, direction: "asc" });
+            if (!r.ok) return { ok: false, error: r.error, data: { note: "labels were added and kept; sorting failed — try output:'table'" } };
+            done.push("sorted best value first");
+          }
+        }
+        return {
+          ok: true,
+          data: { summary: `unit prices per ${cd.targetUnit}: ${done.join(", ")}`, calcId: cd.calcId, datasetId, targetUnit: cd.targetUnit, rankedCount: cd.rankedCount, unrankable: cd.unrankable, missingByField: (ex.data as any).missingByField },
+          warnings: calc.warnings,
+        };
+      }
+
       case "hide_elements": {
         const r = await this.rt<{ stepId: string }>("hide_elements", { refs: a.refs, userExplicitlyRequested: a.userExplicitlyRequested === true, txId: tx });
         if (!r.ok) return r;

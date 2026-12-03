@@ -1,6 +1,9 @@
 # Change history
 
 ## 2026-12-03
+* **Create**: `compare_unit_prices` composite tool (extract→calc→label/table→sort in one verified call); table output survives re-rendering lists. Found by simulating LLM latency (1.5 s/round) on `heldout/rerender.html`: granular tools hit stale refs; end-of-run check correctly rolled back.
+* **Fix**: real-page probes (Wikipedia, books.toscrape.com) showed card `<article>`s taken as main content and nav lists outranking product grids; both fixed.
+* **Create**: `scripts/parley-smoke.ts` live check (auth, completion, tool call, continuation; `--probe` for wire format).
 * **Decision**: Avoid paid Browserbase — add `APP_MODE=server` (single always-on container with in-process Chromium and in-memory store) and a Dockerfile for free Hugging Face Spaces hosting. Upstash only needed for multi-instance.
 * **Create**: Parley JSON-action fallback (`PARLEY_TOOL_MODE=json`), `/api/health`, browser-session cap + idle sweeper, origin pinning via `PUBLIC_ORIGIN`.
 * **Create**: Implemented vertical slice — in-page runtime, typed tools, auto-verification with rollback, undo journal, agent loop, Parley provider (configurable wire format), MOCK planner, session API, UI, OKF parser/retrieval/export/import.
