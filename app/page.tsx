@@ -234,7 +234,7 @@ export default function Home() {
                 Import recipe (.md)
                 <input type="file" accept=".md,text/markdown" hidden disabled={!session} onChange={(e) => e.target.files?.[0] && importRecipe(e.target.files[0])} />
               </label>
-              <label className="row" style={{ gap: 4 }}>
+              <label className="row" style={{ gap: 6, flexWrap: "nowrap", alignItems: "flex-start" }}>
                 <input type="checkbox" checked={useSaved} onChange={(e) => setUseSaved(e.target.checked)} disabled={!session?.savedRecipe} />
                 <span className={session?.savedRecipe ? "" : "muted"}>Reuse my last verified recipe{session?.savedRecipe ? `: ${session.savedRecipe}` : ""}</span>
               </label>
