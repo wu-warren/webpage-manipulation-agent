@@ -71,7 +71,7 @@ To re-check, run `gh run list -R wu-warren/webpage-manipulation-agent` and `curl
 
 ### Rules that matter most here
 
-- Never print, log or commit secrets.
+- Never print, log or commit secrets. To replace the Parley key, see "Replacing the Parley API key" under [Deployment](#deployment).
   - `.env` is local only.
   - In production, the Parley key and signing secret are Azure Container App secrets (`parley-api-key`, `session-signing-secret`).
   - GitHub holds **no** secrets, only OIDC variables.
@@ -426,6 +426,36 @@ Teammates need **GitHub write access only**. They need no Azure account and no s
 **Changing runtime config:**
 - Settings: `az containerapp update -g webpage-agent-rg -n webpage-agent --set-env-vars KEY=value`
 - Secrets: `az containerapp secret set ...`, then restart the revision.
+
+**Replacing the Parley API key (or the session signing secret):**
+
+*Who can do it:* anyone with Contributor rights on resource group `webpage-agent-rg`. At first that's only the subscription owner (wuwarren@mit.edu). To let a teammate rotate keys, the owner runs:
+```sh
+az role assignment create --assignee <teammate>@mit.edu --role Contributor \
+  --scope /subscriptions/b321502a-abb8-4634-be5c-a40d4bf16906/resourceGroups/webpage-agent-rg
+```
+The GitHub deploy identity also has Contributor rights on this group. So anyone with write access to the repo could change secrets by editing the workflow. Grant repo write access only to people you would trust with the key.
+
+*Steps* (Azure CLI logged in with `az login`, subscription "Azure for Students"):
+```sh
+# 1. Paste the new key at the silent prompt. It never appears on screen or in shell history.
+read -rs KEY && az containerapp secret set -g webpage-agent-rg -n webpage-agent \
+  --secrets "parley-api-key=$KEY" -o none && unset KEY
+
+# 2. Secrets apply only after a restart.
+REV=$(az containerapp revision list -g webpage-agent-rg -n webpage-agent \
+  --query "[?properties.active].name | [0]" -o tsv)
+az containerapp revision restart -g webpage-agent-rg -n webpage-agent --revision "$REV"
+
+# 3. Check: ok=true and missingConfig empty, then do one real run in the UI.
+curl -s https://webpage-agent.ashyriver-c4e172e2.northcentralus.azurecontainerapps.io/api/health
+```
+
+Notes:
+- **Signing secret:** to rotate it, use `session-signing-secret=$(openssl rand -hex 32)` in step 1. This logs everyone out of their current sessions.
+- **Local development:** edit `PARLEY_API_KEY` in your own `.env`. That file is never committed and never deployed.
+- **GitHub:** do **not** put the key in GitHub. Deploys don't need it.
+- **Old keys:** revoke the old key in Parley after the new one works.
 
 **Limits of this option:**
 - It is a single instance with in-memory sessions. Scale-to-zero or a restart drops sessions, and users simply reopen the page.
