@@ -26,12 +26,13 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | Browser egress policy: allowlist navigation, private/metadata IPs, WebSockets, popups, downloads | Verified (local Chromium) | `tests/browser/security.test.ts`, `tests/unit/security.test.ts` |
 | OKF: curated recipe retrieval, safe parser, linked bundle export (ZIP), single-recipe import, recipe reuse | Verified | `tests/unit/okf.test.ts`, smoke test |
 | UI: screenshot preview, streaming trace, verification, undo, export/import | Verified manually (local mode, mock planner) | Smoke test |
-| **MIT Parley runtime model** | **Implemented, not verified.** Protocol is configurable (OpenAI- or Anthropic-style). Credentials and docs not yet available. | Mocked-HTTP unit tests only |
+| **MIT Parley runtime model** | **Verified live** (2026-12-03): `https://parley.api.mit.edu/v1`, `gpt-5.4-mini`, OpenAI style, native tool calls. A real run on fixture A (unit prices + sort) ended `verified`. The Anthropic style returns 404 on Parley. | `scripts/parley-smoke.ts --probe`, `scripts/debug-run.ts` |
 | **Single-server mode** (`APP_MODE=server`: one always-on container with in-process Chromium; no Browserbase or Redis needed) | Verified locally (`next start` with server settings). The Docker image itself is not built yet (no Docker on the dev machine). | Curl smoke test; capacity and sweeper browser test |
 | **Hugging Face Spaces deploy** (free) | **Not deployed.** Dockerfile and `scripts/prepare-hf-space.sh` are ready. | See [Deployment](#deployment) |
 | **Browserbase remote browser** (optional, paid) | **Implemented, not verified.** No credentials. | Code only (`lib/browser/browserbase.ts`) |
 | **Upstash Redis store** (needed only for multi-instance/Vercel) | **Implemented, not verified.** | Code only (`lib/store/redis.ts`) |
-| End-to-end eval with a real LLM | **Blocked on Parley.** | See [Evaluation](#evaluation) |
+| End-to-end eval with a real LLM | **Not run yet** (Parley now works). | See [Evaluation](#evaluation) |
+| **Any-public-site mode** (`APPROVED_DOMAINS=*`) | Implemented. URL and egress checks are unit-tested. The DNS-rebinding kill switch (`serverAddr` check) is **not tested**, because rebinding can't be simulated locally. | `tests/unit/security.test.ts` |
 
 ## Quick start (local, offline)
 
@@ -89,8 +90,8 @@ Dev helpers: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices p
 | `CHROMIUM_NO_SANDBOX` | no | `1` only in containers that can't run Chromium's sandbox (the Dockerfile sets it) |
 | `WMA_DISABLED` | no | `1` = global kill switch (503 on session/run) |
 | `PARLEY_API_KEY` | for real runs | MIT Parley key (from https://parley.mit.edu, "Parley API") |
-| `PARLEY_BASE_URL` | for real runs | API base URL from Parley docs. Must be `https://…mit.edu`. |
-| `PARLEY_MODEL` | for real runs | Model ID listed in Parley docs |
+| `PARLEY_BASE_URL` | for real runs | `https://parley.api.mit.edu/v1` (verified). Must be `https://…mit.edu`. |
+| `PARLEY_MODEL` | for real runs | e.g. `gpt-5.4-mini` (verified) |
 | `PARLEY_API_STYLE` | for real runs | `openai` (POST `{base}/chat/completions`, Bearer auth, function tools) or `anthropic` (POST `{base}/v1/messages`, `x-api-key`, `tool_use`). **Set whatever the Parley docs specify. Nothing is assumed.** |
 | `PARLEY_TOOL_MODE` | no | `native` (default) or `json`. `json` is a strict JSON-action fallback for endpoints without tool calling: one `{"tool","args"}` object per reply, allowlisted names, zod-validated arguments. |
 | `PARLEY_TIMEOUT_MS` | no | Per-request timeout (default 45000) |
@@ -99,7 +100,7 @@ Dev helpers: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices p
 | `BROWSERBASE_RISK_POLICY_ID` | no | Browserbase Navigation Policy ID (provider-side redirect/popup/frame enforcement; enabled via Browserbase support) |
 | `SESSION_SIGNING_SECRET` | production | ≥32 chars, e.g. `openssl rand -hex 32`. Local mode generates an ephemeral one. |
 | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | production | Sessions, locks, idempotency keys, rate limits |
-| `APPROVED_DOMAINS` | yes | Comma-separated reviewed public domains (subdomains included). Fixtures are always available. |
+| `APPROVED_DOMAINS` | yes | Comma-separated reviewed public domains (subdomains included), or `*` for any public https site. Fixtures are always available. With `*`, every other check still applies: https only, port 443, no IP literals or internal names, DNS must resolve public for every request, WebSockets/popups/downloads blocked. If the browser actually connects to a private IP (DNS rebinding), the session is killed. A small rebinding window remains; see the threat model. |
 | `AGENT_MAX_ROUNDS` / `AGENT_MAX_TOOL_CALLS` / `AGENT_RUN_TIMEOUT_MS` | no | Run budget (defaults 8 / 20 / 55000; hard caps 12 / 30 / 280000) |
 | `SESSION_TTL_SECONDS` | no | Session lifetime (default 600) |
 | `RATE_LIMIT_RUNS_PER_HOUR`, `GLOBAL_RUNS_PER_DAY` | no | Per-owner and global spend caps (per-IP limit is 3× the per-owner limit) |

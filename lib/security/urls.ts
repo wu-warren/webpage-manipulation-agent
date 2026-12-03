@@ -36,6 +36,7 @@ export function isPrivateIP(ip: string): boolean {
 
 export function hostAllowed(host: string, approved: string[]): boolean {
   const h = host.toLowerCase().replace(/\.$/, "");
+  if (approved.includes("*")) return true;
   return approved.some((d) => h === d || h.endsWith("." + d));
 }
 

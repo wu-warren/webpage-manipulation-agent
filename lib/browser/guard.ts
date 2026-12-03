@@ -4,7 +4,7 @@ import { FIXTURE_HOST, hostAllowed, hostResolvesPublic, isPrivateIP } from "../s
 import { FIXTURES } from "../fixtures/fixtures.generated";
 import { isIP } from "node:net";
 
-export interface GuardStats { blocked: { url: string; reason: string }[] }
+export interface GuardStats { blocked: { url: string; reason: string }[]; killed?: boolean }
 
 export interface GuardOptions { approvedDomains: string[]; allowFixtures: boolean }
 
@@ -47,6 +47,21 @@ export async function installGuard(context: BrowserContext, opts: GuardOptions, 
       return route.abort("blockedbyclient");
     }
     return route.continue();
+  });
+  // Second line of defense against DNS rebinding: the route check above resolves DNS itself, but Chromium
+  // resolves again. serverAddr() is the IP the browser actually connected to; if any response came from a
+  // private address, the whole session is killed (its page may already hold that response).
+  context.on("response", (res) => {
+    res
+      .serverAddr()
+      .then((addr) => {
+        if (addr && isPrivateIP(addr.ipAddress.replace(/^\[|\]$/g, ""))) {
+          if (stats.blocked.length < 50) stats.blocked.push({ url: res.url().split("?")[0]!.slice(0, 200), reason: "connected to private IP (rebinding?) - session closed" });
+          stats.killed = true;
+          context.close().catch(() => {});
+        }
+      })
+      .catch(() => {});
   });
   // WebSockets are not needed for read-and-transform and are a common exfiltration/SSRF channel.
   await context.routeWebSocket(/.*/, (ws) => ws.close({ code: 1008, reason: "blocked by policy" }));

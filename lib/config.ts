@@ -64,7 +64,8 @@ export function getConfig(): AppConfig {
     approvedDomains: (process.env.APPROVED_DOMAINS || "")
       .split(",")
       .map((d) => d.trim().toLowerCase())
-      .filter((d) => /^[a-z0-9.-]+\.[a-z]{2,}$/.test(d)),
+      // "*" = any public https site (still subject to the IP/port/scheme checks and the egress guard)
+      .filter((d) => d === "*" || /^[a-z0-9.-]+\.[a-z]{2,}$/.test(d)),
     limits: {
       maxRounds: int("AGENT_MAX_ROUNDS", 8, 1, 12),
       maxToolCalls: int("AGENT_MAX_TOOL_CALLS", 20, 1, 30),

@@ -25,3 +25,22 @@ x-wma-status: implemented
 * With Browserbase, Playwright routes exist only while a request is connected; idle-time page script navigation is caught on the next request (page restored) and provider Navigation Policies are recommended.
 * Page scripts can find the runtime property via `Object.getOwnPropertyNames(window)`; the key prevents collisions, not a determined hostile page.
 * Visible-but-tiny text (1px) can still reach the model as data; it cannot grant capabilities.
+
+## Any-public-site mode (`APPROVED_DOMAINS=*`), decided 2026-12-03
+
+The project owner chose to open the public demo to any public https site. This departs from the CLAUDE.md default of a reviewed allowlist.
+
+**Still enforced:**
+- every request's host must resolve only to public IPs;
+- no IP literals, internal names, credentials or non-443 ports;
+- https only;
+- WebSockets, popups, downloads and service workers are blocked.
+
+**Added for this mode:** after each response, the IP the browser actually connected to (`serverAddr`) is checked. A private address kills the whole browser context.
+
+**Residual risk:**
+- DNS rebinding can still deliver one private response before the kill.
+- The demo acts as a general-purpose browser running from the host's IP.
+- Extra model spend is bounded by the rate limits.
+
+The kill path is untested, because rebinding can't be simulated locally.

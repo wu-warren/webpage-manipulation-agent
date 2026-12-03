@@ -183,7 +183,7 @@ export default function Home() {
         <section className="panel">
           <div className="section">
             <div className="row">
-              <input type="text" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://… (approved domains) or a fixture" aria-label="Page URL" />
+              <input type="text" value={url} onChange={(e) => setUrl(e.target.value)} placeholder={cfg?.approvedDomains.includes("*") ? "https://… any public site, or pick a fixture" : "https://… (approved domains) or a fixture"} aria-label="Page URL" />
               <button onClick={open} disabled={!!busy || !url}>Open</button>
             </div>
             <div className="row" style={{ marginTop: 6 }}>
@@ -191,7 +191,7 @@ export default function Home() {
                 <option value="">Demo fixtures (synthetic test pages)…</option>
                 {cfg?.fixtures.map((f) => <option key={f.id} value={f.url}>{f.label}</option>)}
               </select>
-              <span className="muted" style={{ fontSize: 12 }}>Approved sites: {cfg?.approvedDomains.join(", ") || "none"}</span>
+              <span className="muted" style={{ fontSize: 12 }}>Approved sites: {cfg?.approvedDomains.includes("*") ? "any public https site" : cfg?.approvedDomains.join(", ") || "none"}</span>
             </div>
           </div>
           <div className="preview">

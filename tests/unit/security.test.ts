@@ -168,3 +168,24 @@ describe("Parley JSON-action fallback", async () => {
     expect(r.toolCalls[0]!.name).toBe("inspect_page");
   });
 });
+
+describe("tool specs sent to the model", async () => {
+  const { toolSpecs } = await import("@/lib/agent/loop");
+  it("every tool has a top-level object schema (OpenAI-compatible APIs reject top-level anyOf)", () => {
+    for (const t of toolSpecs()) expect(t.parameters.type, t.name).toBe("object");
+    const labels = toolSpecs().find((t) => t.name === "add_labels")!.parameters as any;
+    expect(Object.keys(labels.properties).sort()).toEqual(["calcId", "items"]);
+    expect(labels.required).toEqual([]);
+  });
+});
+
+describe("wildcard domain mode", async () => {
+  const { checkUrlSyntax } = await import("@/lib/security/urls");
+  const { decide } = await import("@/lib/browser/guard");
+  it("allows any public https host but keeps every other check", async () => {
+    expect(checkUrlSyntax("https://www.example.org/page", ["*"]).ok).toBe(true);
+    for (const bad of ["http://example.org", "https://127.0.0.1/", "https://localhost/", "https://u:p@example.org", "https://example.org:8443/", "https://metadata.google.internal/"])
+      expect(checkUrlSyntax(bad, ["*"]).ok, bad).toBe(false);
+    expect(await decide("https://169.254.169.254/latest/meta-data", true, { approvedDomains: ["*"], allowFixtures: false })).toMatchObject({ allow: false });
+  });
+});

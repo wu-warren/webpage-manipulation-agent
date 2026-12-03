@@ -500,7 +500,11 @@ export class ToolExecutor {
           const o = await this.rt<any[]>("observe", { queries: [{ type: "page" }] });
           const ob = o.ok ? o.data[0] : null;
           const mainOk = ob?.ok && ob.mainVisible !== false;
-          const mainSame = !this.state.baseline?.mainFp || !ob?.mainFp || ob.mainFp === this.state.baseline.mainFp || tool === "reorder_group" || tool === "filter_group" || tool === "add_labels" || tool === "render_table";
+          // Labels, reordering, filtering and tables intentionally change main-content text; after any of them
+          // (in this tool call or an earlier committed step) the fingerprint check no longer applies.
+          const textChangers = new Set(["reorder_group", "filter_group", "add_labels", "render_table", "compare_unit_prices"]);
+          const intended = textChangers.has(tool) || this.state.steps.some((s) => textChangers.has(s.tool));
+          const mainSame = !this.state.baseline?.mainFp || !ob?.mainFp || ob.mainFp === this.state.baseline.mainFp || intended;
           push("protected_visible(main content visible)", !!mainOk && !!mainSame, "main visible & unchanged text", ob?.ok ? { mainVisible: ob.mainVisible, mainTextUnchanged: mainSame } : ob?.error);
           break;
         }

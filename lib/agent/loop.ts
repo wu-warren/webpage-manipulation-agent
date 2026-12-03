@@ -39,9 +39,25 @@ export function toolSpecs(): ToolSpec[] {
   cachedSpecs = TOOL_NAMES.map((name) => {
     const schema = z.toJSONSchema(TOOL_SCHEMAS[name], { io: "input", unrepresentable: "any" }) as Record<string, unknown>;
     delete schema.$schema;
-    return { name, description: TOOL_DESCRIPTIONS[name], parameters: schema };
+    return { name, description: TOOL_DESCRIPTIONS[name], parameters: flattenUnion(schema) };
   });
   return cachedSpecs;
+}
+
+/**
+ * OpenAI-style function calling requires a top-level `type: "object"` schema; zod unions emit a top-level
+ * anyOf. Merge the variants into one object (properties united, only common keys required) and describe the
+ * alternatives. The server still validates the exact union with zod before anything runs.
+ */
+export function flattenUnion(schema: Record<string, unknown>): Record<string, unknown> {
+  const variants = schema.anyOf as Record<string, any>[] | undefined;
+  if (schema.type === "object" || !Array.isArray(variants)) return schema;
+  const properties: Record<string, unknown> = {};
+  for (const v of variants) Object.assign(properties, v.properties ?? {});
+  const req = variants.map((v) => new Set<string>(v.required ?? []));
+  const required = [...req[0]!].filter((k) => req.every((r) => r.has(k)));
+  const alts = variants.map((v) => `{${Object.keys(v.properties ?? {}).join(", ")}}`).join(" OR ");
+  return { type: "object", description: `Use exactly one argument shape: ${alts}`, properties, required, additionalProperties: false };
 }
 
 function sanitizeArgsForTrace(args: unknown): unknown {
@@ -94,6 +110,7 @@ export async function runAgent(opts: {
   let rounds = 0;
   let repairs = 0;
   let nudged = false;
+  let lastVerifyFailed = false; // result of the most recent explicit verify call
   let model = provider.id;
   let finish: { outcome: string; summary: string; question?: string } | null = null;
   let stopReason = "";
@@ -170,6 +187,8 @@ export async function runAgent(opts: {
       emit({ type: "tool_result", at: Date.now(), name: tc.name, ok: r.ok, ms, summary: summarizeResult(tc.name, r), mutating: isMutating(tc.name) });
       const vs = state.verifications.slice(vBefore, vBefore + 40);
       if (vs.length) emit({ type: "verification", at: Date.now(), tool: tc.name, results: vs.map((v) => ({ assertion: `${v.tool !== tc.name ? v.tool + ": " : ""}${v.assertion}`, pass: v.pass, expected: v.expected, actual: v.actual })) });
+      if (tc.name === "verify") lastVerifyFailed = !(r.ok && (r.data as { allPassed?: boolean } | undefined)?.allPassed);
+      else if (isMutating(tc.name) && r.ok) lastVerifyFailed = false; // a later change supersedes an earlier failed check
       if (!r.ok && r.error?.code === "verification_failed") {
         repairs++;
         if (repairs > limits.maxRepairs) {
@@ -217,6 +236,9 @@ export async function runAgent(opts: {
     status = "needs_clarification";
   } else if (finish.outcome === "cannot_do") {
     status = stepIds.length ? "partial" : "refused";
+  } else if (stepIds.length && lastVerifyFailed) {
+    status = "partial";
+    message += " [Server check: the final verify call reported failed assertions, so this run is not marked verified.]";
   } else {
     status = stepIds.length ? "verified" : "no_change";
   }

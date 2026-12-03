@@ -4,6 +4,13 @@ import { runAgent } from "../lib/agent/loop";
 import { MockScriptedProvider } from "../lib/agent/providers/mock";
 import { getProvider } from "../lib/agent/providers";
 import { FIXTURE_ORIGIN } from "../lib/security/urls";
+import path from "node:path";
+
+try {
+  process.loadEnvFile?.(path.resolve(__dirname, "../.env"));
+} catch {
+  /* no .env */
+}
 
 async function main() {
   const [fixture, instruction] = process.argv.slice(2).filter((a) => !a.startsWith("--"));
