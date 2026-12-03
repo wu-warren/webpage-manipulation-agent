@@ -41,7 +41,7 @@ class ToolError extends Error {
 
 const GEN_ATTR = "data-wma-generated";
 const HIDDEN_ATTR = "data-wma-hidden";
-const MAX_WALK = 6000;
+const MAX_WALK = 20000;
 const TEXT_CAP = 500;
 
 const PRICE_RE = /(?:[$€£¥]\s?\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s?(?:USD|EUR|GBP|€)\b)/;
@@ -212,10 +212,19 @@ function install(key: string): boolean {
     return raw.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
   }
   function mainContent(): Element | null {
-    const cands = Array.from(document.querySelectorAll("main, [role=main], article")).filter(isVisible);
-    if (cands.length) {
-      cands.sort((a, b) => sourceText(b).length - sourceText(a).length);
-      return cands[0]!;
+    const mains = Array.from(document.querySelectorAll("main, [role=main]")).filter(isVisible);
+    if (mains.length) {
+      mains.sort((a, b) => sourceText(b).length - sourceText(a).length);
+      return mains[0]!;
+    }
+    // <article> is the main content only when it is not one of several sibling cards (product tiles etc.)
+    const articles = Array.from(document.querySelectorAll("article")).filter((a) => isVisible(a) && !a.parentElement?.closest("article"));
+    if (articles.length) {
+      const lens = articles.map((a) => sourceText(a).length);
+      const total = lens.reduce((x, y) => x + y, 0);
+      const best = lens.indexOf(Math.max(...lens));
+      // with several articles (cards), one is "main" only if it holds most of the article text
+      if (articles.length === 1 || lens[best]! > 0.6 * total) return articles[best]!;
     }
     // Fallback for pages without landmarks: the element directly containing the most paragraph text.
     const score = new Map<Element, number>();
@@ -365,8 +374,10 @@ function install(key: string): boolean {
         if (avgLen < 8) continue;
         const f = items.map(features);
         const cov = (k: keyof ReturnType<typeof features>) => f.filter((x) => x[k]).length / items.length;
-        const richness = cov("price") + cov("link") + cov("heading") + cov("quantity") + cov("code") + Math.min(1, avgLen / 80);
-        found.push({ parent: el, items, score: items.length * (0.5 + richness), sig: s });
+        const richness = cov("price") + cov("link") + cov("heading") + cov("quantity") + cov("code") + cov("image") + Math.min(1, avgLen / 80);
+        // Content-rich groups beat long thin lists (menus, footnotes); chrome regions are down-weighted.
+        const chrome = el.closest("nav, aside, header, footer, [role=navigation], [role=complementary], [role=contentinfo]") ? 0.35 : 1;
+        found.push({ parent: el, items, score: Math.sqrt(items.length) * Math.pow(0.5 + richness, 1.5) * chrome, sig: s });
       }
     });
     found.sort((a, b) => b.score - a.score);
