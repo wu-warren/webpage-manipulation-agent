@@ -429,33 +429,73 @@ Teammates need **GitHub write access only**. They need no Azure account and no s
 
 **Replacing the Parley API key (or the session signing secret):**
 
-*Who can do it:* anyone with Contributor rights on resource group `webpage-agent-rg`. At first that's only the subscription owner (wuwarren@mit.edu). To let a teammate rotate keys, the owner runs:
+*Who can do it:*
+- the subscription owner;
+- teammates the owner has granted **Contributor on the Container App `webpage-agent`**. That scope can change the app's secrets and settings and restart it, but cannot delete the registry or environment. The current teammates are already set up.
+
+The GitHub deploy identity has Contributor rights on the whole resource group. So anyone with write access to the repo could also change secrets by editing the workflow. Grant repo write access only to people you would trust with the key.
+
+*Owner: granting a new teammate access*
 ```sh
-az role assignment create --assignee <teammate>@mit.edu --role Contributor \
-  --scope /subscriptions/b321502a-abb8-4634-be5c-a40d4bf16906/resourceGroups/webpage-agent-rg
-```
-The GitHub deploy identity also has Contributor rights on this group. So anyone with write access to the repo could change secrets by editing the workflow. Grant repo write access only to people you would trust with the key.
-
-*Steps* (Azure CLI logged in with `az login`, subscription "Azure for Students"):
-```sh
-# 1. Paste the new key at the silent prompt. It never appears on screen or in shell history.
-read -rs KEY && az containerapp secret set -g webpage-agent-rg -n webpage-agent \
-  --secrets "parley-api-key=$KEY" -o none && unset KEY
-
-# 2. Secrets apply only after a restart.
-REV=$(az containerapp revision list -g webpage-agent-rg -n webpage-agent \
-  --query "[?properties.active].name | [0]" -o tsv)
-az containerapp revision restart -g webpage-agent-rg -n webpage-agent --revision "$REV"
-
-# 3. Check: ok=true and missingConfig empty, then do one real run in the UI.
-curl -s https://webpage-agent.ashyriver-c4e172e2.northcentralus.azurecontainerapps.io/api/health
+SCOPE=$(az containerapp show -g webpage-agent-rg -n webpage-agent --query id -o tsv)
+# MIT account (already exists in MIT's directory):
+az role assignment create --assignee <kerberos>@mit.edu --role Contributor --scope "$SCOPE"
+# Non-MIT email: invite as a guest first (Microsoft emails them), then assign:
+GUEST=$(az rest --method post --url https://graph.microsoft.com/v1.0/invitations \
+  --body '{"invitedUserEmailAddress":"<email>","inviteRedirectUrl":"https://portal.azure.com","sendInvitationMessage":true}' \
+  --query invitedUser.id -o tsv)
+az role assignment create --assignee-object-id "$GUEST" --assignee-principal-type User --role Contributor --scope "$SCOPE"
 ```
 
-Notes:
-- **Signing secret:** to rotate it, use `session-signing-secret=$(openssl rand -hex 32)` in step 1. This logs everyone out of their current sessions.
-- **Local development:** edit `PARLEY_API_KEY` in your own `.env`. That file is never committed and never deployed.
+*Teammate: replacing the key from scratch*
+
+You do **not** need your own Azure subscription, an Azure for Students signup, or a credit card. You use the owner's subscription through the access granted above. Nothing is billed to you.
+
+**Who pays for model use:** the deployed app bills whichever Parley key is installed. If you install your own key, model use is charged to your MIT Parley credits.
+
+1. **Accept access.**
+   - **MIT account:** nothing to do.
+   - **Non-MIT email:** open the invitation email from Microsoft ("Massachusetts Institute of Technology invited you…") and click **Accept invitation**. If you have no Microsoft account for that email, it walks you through creating a free one (no payment).
+2. **Install the Azure CLI.**
+   - macOS: `brew install azure-cli`
+   - Windows: `winget install -e --id Microsoft.AzureCLI`
+   - Linux: https://learn.microsoft.com/cli/azure/install-azure-cli
+3. **Sign in to MIT's directory.** A non-MIT guest uses their invited email.
+   ```sh
+   az login --tenant 64afd9ba-0ecf-4acf-bc36-935f6235ba8b --use-device-code
+   az account set --subscription b321502a-abb8-4634-be5c-a40d4bf16906   # "Azure for Students" (owner's)
+   az containerapp show -g webpage-agent-rg -n webpage-agent --query name -o tsv   # should print: webpage-agent
+   ```
+4. **Get the new key** from MIT Parley (https://parley.mit.edu → Parley API). Never paste it into chat, GitHub, issues or commit messages.
+5. **Install the key and restart:**
+   ```sh
+   # Paste the key at the silent prompt. It never appears on screen or in shell history.
+   read -rs KEY && az containerapp secret set -g webpage-agent-rg -n webpage-agent \
+     --secrets "parley-api-key=$KEY" -o none && unset KEY
+
+   # Secrets apply only after a restart.
+   REV=$(az containerapp revision list -g webpage-agent-rg -n webpage-agent \
+     --query "[?properties.active].name | [0]" -o tsv)
+   az containerapp revision restart -g webpage-agent-rg -n webpage-agent --revision "$REV"
+   ```
+6. **Check it.** This should show `"ok":true` and `"missingConfig":[]`. Then open the app and do one real run; a 401/403 error in the trace means the key is wrong.
+   ```sh
+   curl -s https://webpage-agent.ashyriver-c4e172e2.northcentralus.azurecontainerapps.io/api/health
+   ```
+7. Revoke the old key in Parley once the new one works.
+
+*Troubleshooting:*
+
+| Symptom | Fix |
+|---|---|
+| `No subscriptions found` | Log in with `--tenant 64afd9ba-0ecf-4acf-bc36-935f6235ba8b`. A guest must accept the invitation first. |
+| `AuthorizationFailed` | Access not granted yet, or you are logged in as a different account. Run `az account show` to check, and ask the owner. |
+| `ResourceNotFound` | Wrong subscription. Re-run the `az account set` line. |
+
+*Other secrets and local development:*
+- **Signing secret:** rotate it with `session-signing-secret=$(openssl rand -hex 32)` in step 5. This logs everyone out of current sessions.
+- **Local development:** use your own `.env` (`PARLEY_API_KEY=...`). It is never committed or deployed.
 - **GitHub:** do **not** put the key in GitHub. Deploys don't need it.
-- **Old keys:** revoke the old key in Parley after the new one works.
 
 **Limits of this option:**
 - It is a single instance with in-memory sessions. Scale-to-zero or a restart drops sessions, and users simply reopen the page.
