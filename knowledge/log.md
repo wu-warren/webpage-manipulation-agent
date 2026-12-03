@@ -1,6 +1,7 @@
 # Change history
 
 ## 2026-12-03
+* **Decision**: HF org-owned Docker Spaces need a paid plan, so the Space is on a personal account (wuwarren). Teammates deploy by pushing to GitHub `main`; a GitHub Action uploads HEAD to the Space (`scripts/deploy-hf-space.sh`).
 * **Verify**: Parley live: https://parley.api.mit.edu/v1, gpt-5.4-mini, OpenAI chat/completions with native tools (anthropic style 404s).
 * **Fix**: union tool schemas (add_labels, reorder_group, filter_group) emitted top-level anyOf, which Parley/OpenAI reject (HTTP 400). They are now flattened to one object, and zod still validates the exact union.
 * **Fix**: an explicit `verify` after intended edits falsely failed protected_visible (main-text fingerprint). A failed final verify now downgrades the run to `partial`.

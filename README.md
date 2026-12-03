@@ -28,7 +28,7 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | UI: screenshot preview, streaming trace, verification, undo, export/import | Verified manually (local mode, mock planner) | Smoke test |
 | **MIT Parley runtime model** | **Verified live** (2026-12-03): `https://parley.api.mit.edu/v1`, `gpt-5.4-mini`, OpenAI style, native tool calls. A real run on fixture A (unit prices + sort) ended `verified`. The Anthropic style returns 404 on Parley. | `scripts/parley-smoke.ts --probe`, `scripts/debug-run.ts` |
 | **Single-server mode** (`APP_MODE=server`: one always-on container with in-process Chromium; no Browserbase or Redis needed) | Verified locally (`next start` with server settings). The Docker image itself is not built yet (no Docker on the dev machine). | Curl smoke test; capacity and sweeper browser test |
-| **Hugging Face Spaces deploy** (free) | **Not deployed.** Dockerfile and `scripts/prepare-hf-space.sh` are ready. | See [Deployment](#deployment) |
+| **Hugging Face Spaces deploy** (free) | See [Deployment](#deployment) for the current state. Pushes to `main` deploy automatically via GitHub Actions. | `.github/workflows/deploy-hf-space.yml` |
 | **Browserbase remote browser** (optional, paid) | **Implemented, not verified.** No credentials. | Code only (`lib/browser/browserbase.ts`) |
 | **Upstash Redis store** (needed only for multi-instance/Vercel) | **Implemented, not verified.** | Code only (`lib/store/redis.ts`) |
 | End-to-end eval with a real LLM | **Not run yet** (Parley now works). | See [Evaluation](#evaluation) |
@@ -63,7 +63,7 @@ Pick a fixture from the dropdown, then press **Open** and **Run**.
 | `npm run dev` | Next.js dev server |
 | `npm run build` / `npm start` | Production build / server |
 | `npm run start:server` | Production server bound to `0.0.0.0:${PORT:-7860}` (container entrypoint) |
-| `scripts/prepare-hf-space.sh <user>/<space>` | Builds a Hugging Face Space checkout from committed HEAD |
+| `scripts/deploy-hf-space.sh <owner>/<space>` | Uploads committed HEAD to a Hugging Face Space (needs `hf auth login` or `HF_TOKEN`) |
 | `npm run typecheck` | `tsc --noEmit` (strict) |
 | `npm run lint` | ESLint (next config) |
 | `npm test` | Unit tests (vitest): units, OKF, security, Parley provider with mocked HTTP |
@@ -297,7 +297,9 @@ Not deployed yet.
 
 One always-on container runs Next.js and Chromium (`APP_MODE=server`). No Browserbase or Upstash is needed.
 
-1. Create a free account at huggingface.co. Then go to **New Space** → SDK **Docker** → blank template → hardware **CPU basic** (free tier at time of writing; check current terms).
+**Team workflow:** push or merge to `main` on GitHub. `.github/workflows/deploy-hf-space.yml` then uploads that commit to the Space and the Space rebuilds. Teammates need GitHub access only, not Hugging Face access.
+
+1. Create the Space on a **personal** HF account, not an organization. As of 2026-12-03, Docker Spaces on free CPU need a paid Team/Enterprise plan when owned by an organization. Use `hf repos create <user>/<space> --type space --sdk docker --public`, or the web UI (SDK **Docker**, hardware **CPU basic**).
 2. In the Space → **Settings → Variables and secrets**, add:
    - **Secrets:** `PARLEY_API_KEY` and `SESSION_SIGNING_SECRET` (`openssl rand -hex 32`)
    - **Variables:**
@@ -306,7 +308,11 @@ One always-on container runs Next.js and Chromium (`APP_MODE=server`). No Browse
      - `APPROVED_DOMAINS`
      - optional limits (`RATE_LIMIT_RUNS_PER_HOUR`, `GLOBAL_RUNS_PER_DAY`, `MAX_BROWSER_SESSIONS`)
    - The Dockerfile already sets `APP_MODE=server`. Never set `WMA_MOCK_MODEL`.
-3. Run `scripts/prepare-hf-space.sh <user>/<space>`. It copies the **committed** tree (`git archive HEAD`, so `.env` cannot leak), adds the Space README header, and prints the push command. HF asks for an access token with write scope as the git password.
+3. Connect GitHub to the Space. In the GitHub repo → **Settings → Secrets and variables → Actions**, add:
+   - secret `HF_TOKEN`: a **fine-grained** HF token with write access to this Space only
+   - variable `HF_SPACE`: for example `wuwarren/webpage-agent`
+
+   To deploy by hand instead, run `scripts/deploy-hf-space.sh <user>/<space>`. Both paths upload the **committed** tree only (`git archive HEAD`, so `.env` cannot leak) and add the Space README header.
 4. Wait for the build (several minutes: Chromium + Next.js), then open **`https://<user>-<space>.hf.space` directly**.
    - The embedded view on huggingface.co stays blank on purpose: the app forbids framing, and its SameSite=Strict cookie isn't sent inside a third-party frame.
    - Check `/api/health`: `missingConfig` should be empty.
