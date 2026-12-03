@@ -462,8 +462,8 @@ You do **not** need your own Azure subscription, an Azure for Students signup, o
    - Linux: https://learn.microsoft.com/cli/azure/install-azure-cli
 3. **Sign in to MIT's directory.** A non-MIT guest uses their invited email.
    ```sh
-   az login --tenant 64afd9ba-0ecf-4acf-bc36-935f6235ba8b --use-device-code
-   az account set --subscription b321502a-abb8-4634-be5c-a40d4bf16906   # "Azure for Students" (owner's)
+   az login --tenant mit.edu --use-device-code
+   az account set --subscription "Azure for Students"   # the owner's subscription, shared with you via the role assignment
    az containerapp show -g webpage-agent-rg -n webpage-agent --query name -o tsv   # should print: webpage-agent
    ```
 4. **Get the new key** from MIT Parley (https://parley.mit.edu → Parley API). Never paste it into chat, GitHub, issues or commit messages.
@@ -488,9 +488,9 @@ You do **not** need your own Azure subscription, an Azure for Students signup, o
 
 | Symptom | Fix |
 |---|---|
-| `No subscriptions found` | Log in with `--tenant 64afd9ba-0ecf-4acf-bc36-935f6235ba8b`. A guest must accept the invitation first. |
+| `No subscriptions found` | Log in with `--tenant mit.edu`. A guest must accept the invitation first. |
 | `AuthorizationFailed` | Access not granted yet, or you are logged in as a different account. Run `az account show` to check, and ask the owner. |
-| `ResourceNotFound` | Wrong subscription. Re-run the `az account set` line. |
+| `ResourceNotFound` | Wrong subscription. Run `az account list -o table` and pick the "Azure for Students" subscription that contains `webpage-agent-rg`. If you have your own "Azure for Students" subscription, choose by ID instead; the owner can share it privately. |
 
 *Other secrets and local development:*
 - **Signing secret:** rotate it with `session-signing-secret=$(openssl rand -hex 32)` in step 5. This logs everyone out of current sessions.
