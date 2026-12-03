@@ -1,6 +1,8 @@
 # Change history
 
 ## 2026-12-03
+* **Decision**: Avoid paid Browserbase — add `APP_MODE=server` (single always-on container with in-process Chromium and in-memory store) and a Dockerfile for free Hugging Face Spaces hosting. Upstash only needed for multi-instance.
+* **Create**: Parley JSON-action fallback (`PARLEY_TOOL_MODE=json`), `/api/health`, browser-session cap + idle sweeper, origin pinning via `PUBLIC_ORIGIN`.
 * **Create**: Implemented vertical slice — in-page runtime, typed tools, auto-verification with rollback, undo journal, agent loop, Parley provider (configurable wire format), MOCK planner, session API, UI, OKF parser/retrieval/export/import.
 * **Decision**: Model never handles raw numbers — datasets/calcs are server-side and referenced by id; free-text labels cannot state prices.
 * **Decision**: Screenshot preview instead of Browserbase live view (live view is interactive and bypasses navigation policy).

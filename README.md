@@ -27,9 +27,10 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | OKF: curated recipe retrieval, safe parser, linked bundle export (ZIP), single-recipe import, recipe reuse | Verified | `tests/unit/okf.test.ts`, smoke test |
 | UI: screenshot preview, streaming trace, verification, undo, export/import | Verified manually (local mode, mock planner) | Smoke test |
 | **MIT Parley runtime model** | **Implemented, not verified.** Protocol is configurable (OpenAI- or Anthropic-style). Credentials and docs not yet available. | Mocked-HTTP unit tests only |
-| **Browserbase remote browser** | **Implemented, not verified.** No credentials. | Code only (`lib/browser/browserbase.ts`) |
-| **Upstash Redis store** | **Implemented, not verified.** | Code only (`lib/store/redis.ts`) |
-| **Public deployment (Vercel)** | **Not deployed.** Needs credentials and authorization. | See [Deployment](#deployment) |
+| **Single-server mode** (`APP_MODE=server`: one always-on container with in-process Chromium; no Browserbase or Redis needed) | Verified locally (`next start` with server settings). The Docker image itself is not built yet (no Docker on the dev machine). | Curl smoke test; capacity and sweeper browser test |
+| **Hugging Face Spaces deploy** (free) | **Not deployed.** Dockerfile and `scripts/prepare-hf-space.sh` are ready. | See [Deployment](#deployment) |
+| **Browserbase remote browser** (optional, paid) | **Implemented, not verified.** No credentials. | Code only (`lib/browser/browserbase.ts`) |
+| **Upstash Redis store** (needed only for multi-instance/Vercel) | **Implemented, not verified.** | Code only (`lib/store/redis.ts`) |
 | End-to-end eval with a real LLM | **Blocked on Parley.** | See [Evaluation](#evaluation) |
 
 ## Quick start (local, offline)
@@ -60,6 +61,8 @@ Pick a fixture from the dropdown, then press **Open** and **Run**.
 | `npm run generate` | Builds generated assets: the in-page runtime bundle, fixture HTML and the curated recipe manifest. Runs automatically before dev, build, test and eval. |
 | `npm run dev` | Next.js dev server |
 | `npm run build` / `npm start` | Production build / server |
+| `npm run start:server` | Production server bound to `0.0.0.0:${PORT:-7860}` (container entrypoint) |
+| `scripts/prepare-hf-space.sh <user>/<space>` | Builds a Hugging Face Space checkout from committed HEAD |
 | `npm run typecheck` | `tsc --noEmit` (strict) |
 | `npm run lint` | ESLint (next config) |
 | `npm test` | Unit tests (vitest): units, OKF, security, Parley provider with mocked HTTP |
@@ -76,12 +79,16 @@ Dev helpers: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices p
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `APP_MODE` | yes | `local` (in-process Chromium + in-memory store, dev only) or `production` (Browserbase + Upstash required; fails closed without them) |
+| `APP_MODE` | yes | `local`: your machine; mock planner allowed. `server`: one always-on public container with in-process Chromium and in-memory store; signing secret required; mock refused; Secure cookies. `production`: serverless or multi-instance; Browserbase + Upstash required, fails closed without them. |
+| `PUBLIC_ORIGIN` | server/production | Public origin, e.g. `https://<user>-<space>.hf.space`. POST/DELETE requests must carry exactly this `Origin` (CSRF protection behind proxies). |
+| `MAX_BROWSER_SESSIONS` | no | Concurrent isolated browser contexts in local/server mode (default 6 in server mode). Idle contexts are closed after TTL + 60 s. |
+| `CHROMIUM_NO_SANDBOX` | no | `1` only in containers that can't run Chromium's sandbox (the Dockerfile sets it) |
 | `WMA_DISABLED` | no | `1` = global kill switch (503 on session/run) |
 | `PARLEY_API_KEY` | for real runs | MIT Parley key (from https://parley.mit.edu, "Parley API") |
 | `PARLEY_BASE_URL` | for real runs | API base URL from Parley docs. Must be `https://…mit.edu`. |
 | `PARLEY_MODEL` | for real runs | Model ID listed in Parley docs |
 | `PARLEY_API_STYLE` | for real runs | `openai` (POST `{base}/chat/completions`, Bearer auth, function tools) or `anthropic` (POST `{base}/v1/messages`, `x-api-key`, `tool_use`). **Set whatever the Parley docs specify. Nothing is assumed.** |
+| `PARLEY_TOOL_MODE` | no | `native` (default) or `json`. `json` is a strict JSON-action fallback for endpoints without tool calling: one `{"tool","args"}` object per reply, allowlisted names, zod-validated arguments. |
 | `PARLEY_TIMEOUT_MS` | no | Per-request timeout (default 45000) |
 | `WMA_MOCK_MODEL` | no | `1` = offline MOCK planner (local mode only). **Unset it for real runs/evals.** |
 | `BROWSERBASE_API_KEY`, `BROWSERBASE_PROJECT_ID` | production | Remote isolated Chromium. If set in local mode, the Browserbase adapter is used. |
@@ -110,7 +117,7 @@ The Parley docs (https://parley-docs.mit.edu) need an MIT login, so the implemen
    - 429: Parley budget.
 4. Run `npm run eval -- --set all` and paste the summary into [evals/REPORT.md](evals/REPORT.md).
 
-If Parley does not support native tool calls, a strict JSON-action fallback is still needed. It is **not implemented** yet; see Known issues.
+If Parley does not support native tool calls, set `PARLEY_TOOL_MODE=json`.
 
 ### Browserbase setup
 
@@ -163,6 +170,7 @@ All routes check ownership via the signed cookie (404 for missing or foreign ses
 | Route | Body | Result |
 |---|---|---|
 | `GET /api/config` | – | Non-secret UI config: mode, model kind, fixtures, allowlist |
+| `GET /api/health` | – | Liveness + names of missing settings (never values) |
 | `POST /api/session` | `{url}` | Opens the page; returns safe session info |
 | `GET /api/session/[id]` | – | Safe status (no provider IDs or keys) |
 | `DELETE /api/session/[id]` | – | Releases the browser session |
@@ -277,7 +285,38 @@ Details and the failure taxonomy are in [evals/REPORT.md](evals/REPORT.md). Resu
 
 ## Deployment
 
-Not deployed. It needs your authorization plus the credentials below.
+Not deployed yet.
+
+### Option A (recommended, free): Hugging Face Spaces, single server
+
+One always-on container runs Next.js and Chromium (`APP_MODE=server`). No Browserbase or Upstash is needed.
+
+1. Create a free account at huggingface.co. Then go to **New Space** → SDK **Docker** → blank template → hardware **CPU basic** (free tier at time of writing; check current terms).
+2. In the Space → **Settings → Variables and secrets**, add:
+   - **Secrets:** `PARLEY_API_KEY` and `SESSION_SIGNING_SECRET` (`openssl rand -hex 32`)
+   - **Variables:**
+     - `PARLEY_BASE_URL`, `PARLEY_MODEL`, `PARLEY_API_STYLE`, and `PARLEY_TOOL_MODE` if needed
+     - `PUBLIC_ORIGIN=https://<user>-<space>.hf.space`
+     - `APPROVED_DOMAINS`
+     - optional limits (`RATE_LIMIT_RUNS_PER_HOUR`, `GLOBAL_RUNS_PER_DAY`, `MAX_BROWSER_SESSIONS`)
+   - The Dockerfile already sets `APP_MODE=server`. Never set `WMA_MOCK_MODEL`.
+3. Run `scripts/prepare-hf-space.sh <user>/<space>`. It copies the **committed** tree (`git archive HEAD`, so `.env` cannot leak), adds the Space README header, and prints the push command. HF asks for an access token with write scope as the git password.
+4. Wait for the build (several minutes: Chromium + Next.js), then open **`https://<user>-<space>.hf.space` directly**.
+   - The embedded view on huggingface.co stays blank on purpose: the app forbids framing, and its SameSite=Strict cookie isn't sent inside a third-party frame.
+   - Check `/api/health`: `missingConfig` should be empty.
+5. Smoke test from a clean browser: open a fixture, run, undo, export; try a disallowed URL.
+
+Limits of this option:
+
+- It is a single instance with in-memory sessions. A restart or sleep drops sessions, and users simply reopen the page.
+- Free Spaces sleep after a period of no traffic, so the first visit then waits for a cold start.
+- Do not scale it to more than one replica without switching to Upstash.
+
+The same Dockerfile works on Render, Railway, Fly.io or a VM. Set `PORT` if the host requires another port.
+
+### Option B: Vercel + Browserbase + Upstash (paid browser)
+
+It needs your authorization plus the credentials below.
 
 1. Create Upstash Redis, a Browserbase project (paid plan for keepAlive) and Parley API access.
 2. In Vercel → Project → Settings → Environment Variables (Production), set:
@@ -318,7 +357,9 @@ The local adapter refuses to run on Vercel. Browser binaries are never bundled.
 ## Known issues and limitations
 
 - Parley, Browserbase, Upstash and deployment are **not verified** against live services (no credentials).
-- No JSON-action fallback for models without native tool calling.
+- The JSON-action fallback (`PARLEY_TOOL_MODE=json`) is only tested with mocked HTTP.
+- Server mode is single-instance by design: in-memory sessions, and a restart drops them.
+- In the Docker image, Chromium runs without its own sandbox (`CHROMIUM_NO_SANDBOX=1`). Isolation relies on the container plus the egress guard.
 - Main frame only. Iframes and shadow DOM are reported as unsupported.
 - Pages that continuously re-render (React lists, timers) can overwrite edits. This is detected and reported, not fought.
 - European decimal commas (`2,49 €`) are not parsed as prices; those items are reported unrankable.
@@ -328,8 +369,8 @@ The local adapter refuses to run on Vercel. Browser binaries are never bundled.
 ## Next steps (highest value first)
 
 1. Configure Parley, run `npm run eval -- --set all`, and record the baseline in `evals/REPORT.md`.
-2. Provision Browserbase, Upstash and Vercel, deploy, and run the smoke test.
-3. Add a JSON-action fallback if Parley lacks native tools. Fix the failure modes found by the real-model eval, then re-run, labeling post-fix runs as not held-out.
+2. Deploy to Hugging Face Spaces (Option A) and run the smoke test from a clean browser.
+3. Fix the failure modes found by the real-model eval, then re-run, labeling post-fix runs as not held-out.
 
 ## References
 

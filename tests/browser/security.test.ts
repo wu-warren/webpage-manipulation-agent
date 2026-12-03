@@ -67,3 +67,14 @@ describe("oversized DOM is bounded", () => {
     await a.close(handle);
   });
 });
+
+describe("server-mode resource bounds", () => {
+  it("caps concurrent browser sessions and sweeps idle ones", async () => {
+    const { LocalAdapter, CapacityError, localSessionCount } = await import("@/lib/browser/local");
+    const a = new LocalAdapter([], { maxSessions: localSessionCount() + 1, idleTtlMs: 60_000 });
+    const { handle } = await a.open(`${FIXTURE_ORIGIN}/dev/grocery-a.html`);
+    await expect(a.open(`${FIXTURE_ORIGIN}/dev/grocery-a.html`)).rejects.toBeInstanceOf(CapacityError);
+    await a.sweep(Date.now() + 120_000); // pretend the owner walked away
+    await expect(a.withPage(handle, async () => 1)).rejects.toThrow(/ended/);
+  });
+});

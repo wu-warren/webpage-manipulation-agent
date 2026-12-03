@@ -5,7 +5,10 @@ import { getConfig, ConfigError } from "../config";
 
 const g = globalThis as unknown as { __wmaKV?: KV };
 
-/** Production fails closed without Redis; local mode uses the clearly non-production memory store. */
+/**
+ * production (multi-instance) fails closed without Redis. local and server (exactly one process) may use
+ * the in-memory store; in server mode that is correct only while the app runs as a single instance.
+ */
 export function getStore(): KV {
   if (g.__wmaKV) return g.__wmaKV;
   const { mode } = getConfig();

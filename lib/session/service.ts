@@ -67,7 +67,7 @@ function ttl() {
 }
 
 function modelMode(): PublicSession["modelMode"] {
-  if (process.env.WMA_MOCK_MODEL === "1" || process.env.WMA_MOCK_MODEL === "true") return "mock";
+  if (!getConfig().public && (process.env.WMA_MOCK_MODEL === "1" || process.env.WMA_MOCK_MODEL === "true")) return "mock";
   return process.env.PARLEY_API_KEY && process.env.PARLEY_BASE_URL && process.env.PARLEY_MODEL && process.env.PARLEY_API_STYLE ? "parley" : "unconfigured";
 }
 
@@ -160,6 +160,7 @@ export async function createSession(ownerId: string, ipHash: string, rawUrl: str
   try {
     opened = await adapter.open(chk.url.href);
   } catch (e) {
+    if ((e as Error).name === "CapacityError" || (e as Error).constructor?.name === "CapacityError") throw new HttpError(503, "capacity", (e as Error).message);
     throw new HttpError(502, "open_failed", (e as Error).message.slice(0, 200));
   }
   // redirects are re-checked: the final document must still be allowed

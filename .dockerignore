@@ -1,0 +1,16 @@
+node_modules
+.next
+.git
+.env
+.env.*
+!.env.example
+*.pdf
+*.zip
+*.log
+coverage
+test-results
+playwright-report
+evals/results
+.vscode
+.idea
+.claude

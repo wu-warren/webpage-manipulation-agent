@@ -174,7 +174,7 @@ export default function Home() {
             <span className={`badge ${cfg.model === "mock" ? "mock" : cfg.model === "unconfigured" ? "bad" : ""}`}>
               model: {cfg.model === "mock" ? "MOCK planner (not an LLM)" : cfg.model === "parley" ? `MIT Parley · ${cfg.modelName}` : "not configured"}
             </span>
-            <span className="badge">browser: {cfg.browser === "local" ? "local Chromium (dev)" : "Browserbase"}</span>
+            <span className="badge">browser: {cfg.browser === "local" ? "local Chromium (dev)" : cfg.browser === "server" ? "isolated Chromium (server)" : "Browserbase"}</span>
             <span className="badge">changes affect only your private copy</span>
           </>
         )}

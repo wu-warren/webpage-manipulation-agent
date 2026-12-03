@@ -8,7 +8,7 @@ import { getConfig } from "../../config";
 export function getProvider(): ModelProvider {
   const mockRequested = process.env.WMA_MOCK_MODEL === "1" || process.env.WMA_MOCK_MODEL === "true";
   if (mockRequested) {
-    if (getConfig().mode === "production") throw new ProviderError("config", "WMA_MOCK_MODEL is not allowed in production mode");
+    if (getConfig().public) throw new ProviderError("config", `WMA_MOCK_MODEL is not allowed in ${getConfig().mode} mode`);
     return new MockScriptedProvider();
   }
   return new ParleyProvider(parleyConfigFromEnv());

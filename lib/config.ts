@@ -10,8 +10,21 @@ function int(name: string, def: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.floor(n)));
 }
 
+/**
+ * local      — developer machine: in-process Chromium, in-memory store, mock planner allowed.
+ * server     — ONE always-on public instance (e.g. Hugging Face Spaces, a VM): in-process Chromium and
+ *              in-memory store are allowed because there is exactly one process; signing secret required,
+ *              mock planner refused, Secure cookies.
+ * production — serverless/multi-instance (e.g. Vercel): Browserbase + Upstash required.
+ */
+export type AppMode = "local" | "server" | "production";
+
 export interface AppConfig {
-  mode: "local" | "production";
+  mode: AppMode;
+  /** true for any internet-facing mode */
+  public: boolean;
+  publicOrigin: string | null;
+  maxBrowserSessions: number;
   disabled: boolean;
   approvedDomains: string[];
   limits: {
@@ -28,12 +41,25 @@ export interface AppConfig {
 }
 
 export function getConfig(): AppConfig {
-  const mode = process.env.APP_MODE === "production" ? "production" : "local";
+  const raw = process.env.APP_MODE;
+  const mode: AppMode = raw === "production" ? "production" : raw === "server" ? "server" : "local";
   if (process.env.NODE_ENV === "production" && process.env.VERCEL && mode !== "production") {
     throw new ConfigError("APP_MODE must be 'production' on Vercel");
   }
+  let publicOrigin: string | null = null;
+  if (process.env.PUBLIC_ORIGIN) {
+    try {
+      const u = new URL(process.env.PUBLIC_ORIGIN);
+      publicOrigin = u.origin;
+    } catch {
+      throw new ConfigError("PUBLIC_ORIGIN must be an origin like https://example.hf.space");
+    }
+  }
   return {
     mode,
+    public: mode !== "local",
+    publicOrigin,
+    maxBrowserSessions: int("MAX_BROWSER_SESSIONS", mode === "local" ? 20 : 6, 1, 50),
     disabled: process.env.WMA_DISABLED === "1" || process.env.WMA_DISABLED === "true",
     approvedDomains: (process.env.APPROVED_DOMAINS || "")
       .split(",")

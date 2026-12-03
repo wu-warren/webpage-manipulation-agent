@@ -11,9 +11,9 @@ sources:
 x-wma-status: implemented
 ---
 
-Next.js route handlers (Node runtime) own all credentials. `lib/browser/` has two adapters behind one interface:
+Next.js route handlers (Node runtime) own all credentials. Three modes (`APP_MODE`): `local` (dev), `server` (exactly one always-on public container — the free Hugging Face Spaces deployment), `production` (serverless + Browserbase + Upstash). `lib/browser/` has two adapters behind one interface:
 
-- **local** — Playwright Chromium held in process memory. Development, tests and evals only; refuses to run on Vercel.
+- **local** — Playwright Chromium held in process memory, one BrowserContext per session, capped (`MAX_BROWSER_SESSIONS`) and swept when idle. Used in `local` and `server` modes; refuses to run on Vercel.
 - **browserbase** — `@browserbasehq/sdk` creates a `keepAlive` session; each request reconnects over CDP with `playwright-core`, re-installs the egress guard, runs, and disconnects without ending the session[^bb-keepalive]. Not verified against a live account yet.
 
 State: session records, transactions, OKF run records, locks, idempotency keys and rate counters live in the KV store (`lib/store`): Upstash REST in production, in-memory for local only. DOM state, element refs and the undo journal live inside the page runtime (`lib/runtime/page-runtime.src.ts`), reachable through a per-session secret property name.

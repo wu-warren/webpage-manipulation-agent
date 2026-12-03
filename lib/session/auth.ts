@@ -8,7 +8,7 @@ const g = globalThis as unknown as { __wmaEphemeralSecret?: string };
 function secret(): string {
   const s = process.env.SESSION_SIGNING_SECRET;
   if (s && s.length >= 32) return s;
-  if (getConfig().mode === "production") throw new ConfigError("Missing required environment variables: SESSION_SIGNING_SECRET (32+ chars)");
+  if (getConfig().public) throw new ConfigError("Missing required environment variables: SESSION_SIGNING_SECRET (32+ chars)");
   g.__wmaEphemeralSecret ??= randomBytes(32).toString("hex"); // local only; cookies reset on restart
   return g.__wmaEphemeralSecret;
 }
@@ -32,13 +32,15 @@ export function verifyOwnerCookie(value: string | undefined): string | null {
 }
 
 export function cookieHeader(value: string, maxAgeSec: number): string {
-  const secure = getConfig().mode === "production" ? "; Secure" : "";
+  const secure = getConfig().public ? "; Secure" : "";
   return `${OWNER_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSec}${secure}`;
 }
 
 /** Same-origin check for state-changing requests. */
 export function originAllowed(req: Request): boolean {
   const origin = req.headers.get("origin");
+  const pinned = getConfig().publicOrigin;
+  if (pinned) return origin === pinned; // behind a proxy, compare with the configured public origin
   const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host");
   if (!origin || !host) return false;
   try {

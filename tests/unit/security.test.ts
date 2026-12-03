@@ -139,3 +139,32 @@ describe("Parley provider", () => {
     await expect(p.complete(req)).rejects.toMatchObject({ code: "timeout" });
   });
 });
+
+describe("Parley JSON-action fallback", async () => {
+  const { parseJsonAction } = await import("@/lib/agent/providers/parley");
+  const allowed = new Set(["inspect_page", "finish"]);
+  it("parses plain and fenced actions", () => {
+    expect(parseJsonAction('{"tool":"inspect_page","args":{}}', allowed)[0]).toMatchObject({ name: "inspect_page", args: {} });
+    expect(parseJsonAction('Sure.\n```json\n{"tool":"finish","args":{"outcome":"done","summary":"x"}}\n```', allowed)[0]).toMatchObject({ name: "finish" });
+  });
+  it("never executes unknown tools or malformed JSON", () => {
+    expect(parseJsonAction('{"tool":"run_js","args":{}}', allowed)[0]!.argsError).toMatch(/unknown tool/);
+    expect(parseJsonAction('{"tool": inspect_page}', allowed)[0]!.argsError).toMatch(/valid JSON/);
+    expect(parseJsonAction("I think the page is fine.", allowed)).toEqual([]);
+  });
+  it("sends no native tools and maps history to text in json mode", async () => {
+    let sent: any;
+    const f = (async (_u: string, init: RequestInit) => {
+      sent = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ model: "m", choices: [{ message: { content: '{"tool":"inspect_page","args":{}}' } }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const env = { PARLEY_API_KEY: "k", PARLEY_BASE_URL: "https://api.parley.mit.edu/v1", PARLEY_MODEL: "m", PARLEY_API_STYLE: "openai", PARLEY_TOOL_MODE: "json" };
+    const p = new ParleyProvider(parleyConfigFromEnv(env), f);
+    const r = await p.complete({ system: "s", tools: [{ name: "inspect_page", description: "d", parameters: { type: "object" } }], signal: new AbortController().signal,
+      messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "", toolCalls: [{ id: "a", name: "inspect_page", args: {} }] }, { role: "tool", toolCallId: "a", name: "inspect_page", content: "{\"ok\":true}" }] });
+    expect(sent.tools).toBeUndefined();
+    expect(sent.messages[0].content).toMatch(/TOOL PROTOCOL/);
+    expect(sent.messages[3].content).toMatch(/^TOOL_RESULT inspect_page/);
+    expect(r.toolCalls[0]!.name).toBe("inspect_page");
+  });
+});

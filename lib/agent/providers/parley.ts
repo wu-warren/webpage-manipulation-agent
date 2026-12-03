@@ -5,7 +5,7 @@
 // Set it to whatever the Parley documentation specifies. Missing configuration fails closed.
 import { ProviderError, type Completion, type Message, type ModelProvider, type ToolSpec, type ToolCall } from "../provider";
 
-export interface ParleyConfig { apiKey: string; baseUrl: string; model: string; style: "openai" | "anthropic"; timeoutMs: number }
+export interface ParleyConfig { apiKey: string; baseUrl: string; model: string; style: "openai" | "anthropic"; timeoutMs: number; toolMode: "native" | "json" }
 
 export function parleyConfigFromEnv(env: Record<string, string | undefined> = process.env): ParleyConfig {
   const missing = ["PARLEY_API_KEY", "PARLEY_BASE_URL", "PARLEY_MODEL", "PARLEY_API_STYLE"].filter((n) => !env[n]);
@@ -21,7 +21,9 @@ export function parleyConfigFromEnv(env: Record<string, string | undefined> = pr
   if (u.protocol !== "https:" || !(u.hostname === "mit.edu" || u.hostname.endsWith(".mit.edu"))) {
     throw new ProviderError("config", "PARLEY_BASE_URL must be an https URL on an mit.edu host");
   }
-  return { apiKey: env.PARLEY_API_KEY!, baseUrl: u.href.replace(/\/+$/, ""), model: env.PARLEY_MODEL!, style, timeoutMs: Number(env.PARLEY_TIMEOUT_MS) || 45_000 };
+  const toolMode = env.PARLEY_TOOL_MODE === "json" ? "json" : "native";
+  if (env.PARLEY_TOOL_MODE && env.PARLEY_TOOL_MODE !== "json" && env.PARLEY_TOOL_MODE !== "native") throw new ProviderError("config", "PARLEY_TOOL_MODE must be 'native' or 'json'");
+  return { apiKey: env.PARLEY_API_KEY!, baseUrl: u.href.replace(/\/+$/, ""), model: env.PARLEY_MODEL!, style, timeoutMs: Number(env.PARLEY_TIMEOUT_MS) || 45_000, toolMode };
 }
 
 function parseArgs(raw: unknown): { args: unknown; error?: string } {
@@ -42,6 +44,35 @@ export class ParleyProvider implements ModelProvider {
   }
 
   async complete(req: { system: string; messages: Message[]; tools: ToolSpec[]; signal: AbortSignal }): Promise<Completion> {
+    if (this.cfg.toolMode === "json") return this.completeJson(req);
+    return this.send(req);
+  }
+
+  /**
+   * JSON-action fallback for models/endpoints without native tool calling: tools are described in the
+   * system prompt; the model must answer with exactly one JSON object {"tool": "...", "args": {...}}.
+   * Parsing is strict (allowlisted names; args validated later by zod in the executor).
+   */
+  private async completeJson(req: { system: string; messages: Message[]; tools: ToolSpec[]; signal: AbortSignal }): Promise<Completion> {
+    const catalog = req.tools.map((t) => `- ${t.name}: ${t.description}\n  args JSON schema: ${JSON.stringify(t.parameters)}`).join("\n");
+    const system = `${req.system}\n\nTOOL PROTOCOL: You cannot call tools natively. Reply with EXACTLY ONE JSON object and nothing else: {"tool": "<name>", "args": {...}}. One tool per reply. Tool results arrive in the next user message as TOOL_RESULT. Available tools:\n${catalog}`;
+    const messages: Message[] = req.messages.map((m) => {
+      if (m.role === "assistant") return { role: "assistant", content: m.toolCalls.length ? JSON.stringify({ tool: m.toolCalls[0]!.name, args: m.toolCalls[0]!.args ?? {} }) : m.content, toolCalls: [] };
+      if (m.role === "tool") return { role: "user", content: `TOOL_RESULT ${m.name}: ${m.content}` };
+      return m;
+    });
+    // merge consecutive user messages (some APIs require alternation)
+    const merged: Message[] = [];
+    for (const m of messages) {
+      const last = merged[merged.length - 1];
+      if (last && last.role === "user" && m.role === "user") last.content += "\n\n" + m.content;
+      else merged.push({ ...m } as Message);
+    }
+    const c = await this.send({ system, messages: merged, tools: [], signal: req.signal });
+    return { ...c, toolCalls: parseJsonAction(c.text, new Set(req.tools.map((t) => t.name))) };
+  }
+
+  private async send(req: { system: string; messages: Message[]; tools: ToolSpec[]; signal: AbortSignal }): Promise<Completion> {
     const timeout = AbortSignal.timeout(this.cfg.timeoutMs);
     const signal = AbortSignal.any([req.signal, timeout]);
     const { url, headers, body } = this.cfg.style === "openai" ? this.openaiRequest(req) : this.anthropicRequest(req);
@@ -80,7 +111,7 @@ export class ParleyProvider implements ModelProvider {
     return {
       url: `${this.cfg.baseUrl}/chat/completions`,
       headers: { Authorization: `Bearer ${this.cfg.apiKey}`, "Content-Type": "application/json" },
-      body: { model: this.cfg.model, messages, tools: req.tools.map((t) => ({ type: "function", function: t })), tool_choice: "auto", temperature: 0, max_tokens: 1500 },
+      body: { model: this.cfg.model, messages, ...(req.tools.length ? { tools: req.tools.map((t) => ({ type: "function", function: t })), tool_choice: "auto" } : {}), temperature: 0, max_tokens: 1500 },
     };
   }
   private openaiParse(j: any): Completion {
@@ -112,7 +143,7 @@ export class ParleyProvider implements ModelProvider {
     return {
       url: `${this.cfg.baseUrl}/v1/messages`,
       headers: { "x-api-key": this.cfg.apiKey, "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
-      body: { model: this.cfg.model, system: req.system, messages, tools: req.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })), max_tokens: 1500, temperature: 0 },
+      body: { model: this.cfg.model, system: req.system, messages, ...(req.tools.length ? { tools: req.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })) } : {}), max_tokens: 1500, temperature: 0 },
     };
   }
   private anthropicParse(j: any): Completion {
@@ -121,4 +152,27 @@ export class ParleyProvider implements ModelProvider {
     const toolCalls: ToolCall[] = j.content.filter((c: any) => c.type === "tool_use").slice(0, 8).map((c: any) => ({ id: String(c.id), name: String(c.name), args: c.input ?? {} }));
     return { text, toolCalls, usage: { inputTokens: j?.usage?.input_tokens, outputTokens: j?.usage?.output_tokens }, model: String(j?.model ?? this.cfg.model) };
   }
+}
+
+let jsonCallCounter = 0;
+/** Extract one {"tool","args"} object from model text (optionally fenced). Invalid -> argsError, never executed. */
+export function parseJsonAction(text: string, allowed: Set<string>): ToolCall[] {
+  const t = (text || "").trim();
+  if (!t) return [];
+  const fenced = t.match(/```(?:json)?\s*([\s\S]*?)```/);
+  const body = fenced ? fenced[1]! : t;
+  const start = body.indexOf("{");
+  const end = body.lastIndexOf("}");
+  const id = `json_${++jsonCallCounter}`;
+  if (start === -1 || end <= start) return [];
+  if (end - start > 20_000) return [{ id, name: "invalid", args: {}, argsError: "action too large" }];
+  let obj: any;
+  try {
+    obj = JSON.parse(body.slice(start, end + 1));
+  } catch {
+    return [{ id, name: "invalid", args: {}, argsError: 'reply was not a single valid JSON object {"tool": ..., "args": {...}}' }];
+  }
+  const name = typeof obj?.tool === "string" ? obj.tool : "";
+  if (!allowed.has(name)) return [{ id, name: name.slice(0, 40) || "invalid", args: {}, argsError: `unknown tool; allowed: ${[...allowed].join(", ")}` }];
+  return [{ id, name, args: obj.args && typeof obj.args === "object" ? obj.args : {} }];
 }
