@@ -72,10 +72,17 @@ export class ParleyProvider implements ModelProvider {
     return { ...c, toolCalls: parseJsonAction(c.text, new Set(req.tools.map((t) => t.name))) };
   }
 
-  private async send(req: { system: string; messages: Message[]; tools: ToolSpec[]; signal: AbortSignal }): Promise<Completion> {
+  private async send(req: { system: string; messages: Message[]; tools: ToolSpec[]; signal: AbortSignal }, retried = false): Promise<Completion> {
     const timeout = AbortSignal.timeout(this.cfg.timeoutMs);
     const signal = AbortSignal.any([req.signal, timeout]);
     const { url, headers, body } = this.cfg.style === "openai" ? this.openaiRequest(req) : this.anthropicRequest(req);
+    if (this.cfg.style === "openai" && REASONING_STYLE_MODELS.has(this.cfg.model)) {
+      // Newer OpenAI reasoning models accept only the default temperature and use max_completion_tokens
+      // (which also covers hidden reasoning tokens, so the budget is larger).
+      delete (body as any).temperature;
+      delete (body as any).max_tokens;
+      (body as any).max_completion_tokens = 8000;
+    }
     let res: Response;
     try {
       res = await this.fetchImpl(url, { method: "POST", headers, body: JSON.stringify(body), signal, cache: "no-store" });
@@ -86,7 +93,20 @@ export class ParleyProvider implements ModelProvider {
     }
     if (res.status === 401 || res.status === 403) throw new ProviderError("auth", `Parley rejected credentials (HTTP ${res.status})`);
     if (res.status === 429) throw new ProviderError("rate_limited", "Parley rate limit or budget reached (HTTP 429)");
-    if (!res.ok) throw new ProviderError("unavailable", `Parley error (HTTP ${res.status})`);
+    if (!res.ok) {
+      let detail = "";
+      try {
+        const j = await res.json();
+        detail = String(j?.error?.message ?? "").replace(/[\r\n]+/g, " ").slice(0, 200);
+      } catch {
+        /* no body */
+      }
+      if (res.status === 400 && !retried && this.cfg.style === "openai" && /temperature|max_tokens|max_completion_tokens/i.test(detail)) {
+        REASONING_STYLE_MODELS.add(this.cfg.model); // remembered for this process
+        return this.send(req, true);
+      }
+      throw new ProviderError("unavailable", `Parley error (HTTP ${res.status})${detail ? ": " + detail : ""}`);
+    }
     let json: any;
     try {
       json = await res.json();
@@ -153,6 +173,9 @@ export class ParleyProvider implements ModelProvider {
     return { text, toolCalls, usage: { inputTokens: j?.usage?.input_tokens, outputTokens: j?.usage?.output_tokens }, model: String(j?.model ?? this.cfg.model) };
   }
 }
+
+/** Models that rejected temperature/max_tokens once; their requests use the reasoning-model parameters. */
+const REASONING_STYLE_MODELS = new Set<string>();
 
 let jsonCallCounter = 0;
 /** Extract one {"tool","args"} object from model text (optionally fenced). Invalid -> argsError, never executed. */

@@ -59,6 +59,7 @@ Then edit `.env`. The template already has working defaults; you only need to ch
 |---|---|---|
 | `PARLEY_API_KEY` | your key | **The only value you must add** for real runs. Leave empty if using mock mode. |
 | `WMA_MOCK_MODEL` | empty, or `1` | `1` runs an offline scripted planner (labeled MOCK) with no key and no cost. Good for a first check. |
+| `PARLEY_MODEL` | keep `gpt-5.4-mini`, or another Parley model | See "Changing the model" under [Deployment](#deployment) to list models and test one first. |
 | `APPROVED_DOMAINS` | keep, or `*` | Which real sites you can open locally. The deployed app uses `*` (any public https site). Built-in test pages always work. |
 
 Already correct in the template, so leave them:
@@ -67,7 +68,6 @@ Already correct in the template, so leave them:
 |---|---|
 | `APP_MODE` | `local` |
 | `PARLEY_BASE_URL` | `https://parley.api.mit.edu/v1` |
-| `PARLEY_MODEL` | `gpt-5.4-mini` |
 | `PARLEY_API_STYLE` | `openai` |
 | `PARLEY_TOOL_MODE` | `native` |
 | Limits (`AGENT_*`, `RATE_LIMIT_*`, …) | defaults |
@@ -133,7 +133,7 @@ npm run typecheck && npm run lint && npm test && npm run test:browser
 | Know the current state and what to build next | [Handoff for the next agent](#handoff-for-the-next-agent) |
 | Follow the project rules (security, no fabricated results) | `CLAUDE.md` |
 | Understand the design | [Architecture](#architecture), `knowledge/index.md` |
-| Change deployed settings or the deployed key | [Deployment](#deployment) |
+| Change the model, deployed settings or the deployed key | [Deployment](#deployment) |
 | Fix a local problem | [Troubleshooting](#troubleshooting) |
 
 ## Status at a glance
@@ -555,6 +555,46 @@ Teammates need **GitHub write access only**. They need no Azure account and no s
 **Changing runtime config:**
 - Settings: `az containerapp update -g webpage-agent-rg -n webpage-agent --set-env-vars KEY=value`
 - Secrets: `az containerapp secret set ...`, then restart the revision.
+
+**Changing the model:**
+
+The model is one setting, `PARLEY_MODEL`. Parley serves OpenAI, Anthropic Claude, Google Gemini and other models through the same OpenAI-style endpoint, so keep `PARLEY_API_STYLE=openai`.
+
+*1. List the models your key can use* (the key is never printed):
+```sh
+set -a; . ./.env; set +a
+curl -s -H "Authorization: Bearer $PARLEY_API_KEY" "$PARLEY_BASE_URL/models" | python3 -c "import json,sys; print('\n'.join(sorted(m['id'] for m in json.load(sys.stdin)['data'])))"
+```
+
+*2. Test it locally before deploying.*
+```sh
+PARLEY_MODEL=<model-id> npx tsx scripts/parley-smoke.ts        # needs [PASS]: tool call + continuation
+PARLEY_MODEL=<model-id> npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices per oz and sort by best value"   # needs STATUS verified
+```
+- If the tool call fails but plain completion works, the model lacks native tool calling. Add `PARLEY_TOOL_MODE=json`.
+- Newer OpenAI reasoning models reject `temperature`/`max_tokens`. The provider detects this from the error and retries automatically with `max_completion_tokens`.
+
+*3. Switch.*
+- **Locally:** edit `PARLEY_MODEL` in `.env` and restart `npm run dev`.
+- **Deployed app:** needs Azure access (same as the key; see below). An env-var change creates a new revision automatically, so no restart is needed:
+  ```sh
+  az containerapp update -g webpage-agent-rg -n webpage-agent --set-env-vars PARLEY_MODEL=<model-id>
+  curl -s https://webpage-agent.ashyriver-c4e172e2.northcentralus.azurecontainerapps.io/api/health
+  ```
+  Then do one real run in the UI. The header badge shows the active model.
+
+*Models verified with the full agent* (fixture A unit prices, 2026-12-03, one run each):
+
+| Model | Result |
+|---|---|
+| `gpt-5.4-mini` | `verified` (current default) |
+| `claude-sonnet-5-5` | `verified` |
+| `gpt-5.5` | `verified` (after the reasoning-parameter fix) |
+| `gemini-3.5-flash` | Smoke test passed; full agent run not tried |
+
+Cost and speed differ by model and are billed to whoever's key is installed.
+
+**Eval results are per model.** Re-run `npm run eval` after a switch before quoting success rates, and record the model ID with the results.
 
 **Replacing the Parley API key (or the session signing secret):**
 

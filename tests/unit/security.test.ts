@@ -189,3 +189,28 @@ describe("wildcard domain mode", async () => {
     expect(await decide("https://169.254.169.254/latest/meta-data", true, { approvedDomains: ["*"], allowFixtures: false })).toMatchObject({ allow: false });
   });
 });
+
+describe("Parley reasoning-model parameters", () => {
+  it("retries once without temperature and with max_completion_tokens when the model rejects them", async () => {
+    const bodies: any[] = [];
+    const f = (async (_u: string, init: RequestInit) => {
+      const b = JSON.parse(String(init.body));
+      bodies.push(b);
+      if ("temperature" in b) return new Response(JSON.stringify({ error: { message: "Unsupported value: 'temperature' does not support 0 with this model." } }), { status: 400 });
+      return new Response(JSON.stringify({ model: "r", choices: [{ message: { content: "OK" } }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const p = new ParleyProvider(parleyConfigFromEnv({ PARLEY_API_KEY: "k", PARLEY_BASE_URL: "https://api.parley.mit.edu/v1", PARLEY_MODEL: "reasoning-x", PARLEY_API_STYLE: "openai" }), f);
+    const r = await p.complete({ system: "s", messages: [{ role: "user", content: "hi" }], tools: [], signal: new AbortController().signal });
+    expect(r.text).toBe("OK");
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1].max_completion_tokens).toBeGreaterThan(0);
+    expect(bodies[1].max_tokens).toBeUndefined();
+    await p.complete({ system: "s", messages: [{ role: "user", content: "hi" }], tools: [], signal: new AbortController().signal });
+    expect(bodies).toHaveLength(3); // remembered: no failed first attempt the second time
+  });
+  it("surfaces the provider's 400 message", async () => {
+    const f = (async () => new Response(JSON.stringify({ error: { message: "model not found" } }), { status: 400 })) as unknown as typeof fetch;
+    const p = new ParleyProvider(parleyConfigFromEnv({ PARLEY_API_KEY: "k", PARLEY_BASE_URL: "https://api.parley.mit.edu/v1", PARLEY_MODEL: "nope", PARLEY_API_STYLE: "openai" }), f);
+    await expect(p.complete({ system: "s", messages: [{ role: "user", content: "hi" }], tools: [], signal: new AbortController().signal })).rejects.toThrow(/model not found/);
+  });
+});

@@ -1,6 +1,8 @@
 # Change history
 
 ## 2026-12-03
+* **Verify**: Parley lists 48 models via GET /models. Full agent runs `verified` with claude-sonnet-5-5 and gpt-5.5 (in addition to gpt-5.4-mini); gemini-3.5-flash passed the smoke test.
+* **Fix**: OpenAI reasoning models (gpt-5.5) reject temperature=0/max_tokens. The provider now retries once with max_completion_tokens (remembered per model), and 400 errors include Parley's message.
 * **Verify**: first Azure deploy via GitHub Actions succeeded; public URL healthy. Real Parley runs verified on fixture A (11.9 s) and bbc.com (15.8 s); the metadata IP URL was refused. The OIDC subject needed GitHub's new ID-based format.
 * **Decision**: HF now requires PRO for any Docker Space (personal accounts too), so hosting moved to Azure Container Apps on Azure for Students ($100, no card). GitHub Actions builds the image (ACR Tasks are blocked on student subscriptions) and deploys via OIDC. The environment must be WorkloadProfiles mode, because Express lacks managed identity. The HF workflow was removed.
 * **Decision**: HF org-owned Docker Spaces need a paid plan, so the Space is on a personal account (wuwarren). Teammates deploy by pushing to GitHub `main`; a GitHub Action uploads HEAD to the Space (`scripts/deploy-hf-space.sh`).
