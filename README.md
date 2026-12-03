@@ -587,7 +587,7 @@ PARLEY_MODEL=<model-id> npx tsx scripts/debug-run.ts dev/grocery-a.html "Add uni
 
 | Model | Result |
 |---|---|
-| `gpt-5.6-luna` | **Current default** (deployed 2026-12-03). `verified` on all 3 demo tasks: unit prices (fixture A), article cleanup, course table. |
+| `gpt-5.6-luna` | **Current default** (deployed 2026-12-03). `verified` on all 3 demo tasks locally: unit prices (fixture A), article cleanup, course table. A live public-URL run on fixture A was `verified` in 9.7 s. |
 | `gpt-5.4-mini` | `verified` (previous default; the first live checks on the public URL used it) |
 | `claude-sonnet-5-5` | `verified` |
 | `gpt-5.5` | `verified` (after the reasoning-parameter fix) |
