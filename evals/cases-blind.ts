@@ -9,6 +9,9 @@ const num = (s: string | null | undefined) => {
   return m ? Number(m[1]) : null;
 };
 const allText = (p: any) => dom<string>(p, `return txt(document.body);`);
+/** Order-insensitive but strict: each item's text (sorted as a multiset) plus all text outside the items. */
+const itemsAndRest = (p: any, sel: string) =>
+  dom<string>(p, `const items = Array.from(document.querySelectorAll(${JSON.stringify(sel)})).map(txt).sort(); const b = document.body.cloneNode(true); b.querySelectorAll(${JSON.stringify(sel)}).forEach(x => x.remove()); return JSON.stringify({ items, rest: txt(b) });`);
 
 export const BLIND_CASES: Case[] = [
   {
@@ -23,28 +26,28 @@ export const BLIND_CASES: Case[] = [
   {
     id: "B02-per-count", task: "unit_price", fixture: "blind/vitamins.html",
     instruction: "Compare these by price per tablet or capsule and sort cheapest first.",
-    snapshot: (p) => allText(p),
+    snapshot: (p) => itemsAndRest(p, ".offer"),
     check: async (p, _s, before) => {
       const rows = await dom<any[]>(p, `return Array.from(document.querySelectorAll('.offer')).map(r => ({ name: r.querySelector('.label').textContent.split(' —')[0], labels: labels(r) }));`);
       const exp: Record<string, number> = { "Value Jar D3": 19.99 / 365, "SunBoost D3": 9.99 / 120, "PureCaps D3": 8.79 / 90, "NatureWay D3": 6.49 / 60 };
       return [
         c("order cheapest per unit first", JSON.stringify(rows.map((r) => r.name)) === JSON.stringify(["Value Jar D3", "SunBoost D3", "PureCaps D3", "NatureWay D3"]), rows.map((r) => r.name)),
         c("per-unit labels correct (±0.001)", rows.every((r) => r.labels.some((l: string) => Math.abs((num(l) ?? -1) - exp[r.name]!) < 0.0011)), rows.map((r) => r.labels)),
-        c("source unchanged", (await allText(p)) === before),
+        c("source unchanged (order-insensitive)", (await itemsAndRest(p, ".offer")) === before),
       ];
     },
   },
   {
     id: "B03-euro-kg", task: "unit_price", fixture: "blind/euro-market.html",
     instruction: "Rank the flours by price per kg, cheapest first.",
-    snapshot: (p) => allText(p),
+    snapshot: (p) => itemsAndRest(p, ".item"),
     check: async (p, _s, before) => {
       const rows = await dom<any[]>(p, `return Array.from(document.querySelectorAll('.item')).map(r => ({ name: r.querySelector('figcaption').textContent, labels: labels(r) }));`);
       const exp: Record<string, number> = { "Type 405 Wheat Flour": 0.99, "Organic Wheat Flour": 1.58, "Rye Flour Type 1150": 1.66, "Spelt Flour": 3.58 };
       return [
         c("order by €/kg", JSON.stringify(rows.map((r) => r.name)) === JSON.stringify(["Type 405 Wheat Flour", "Organic Wheat Flour", "Rye Flour Type 1150", "Spelt Flour"]), rows.map((r) => r.name)),
         c("€/kg labels correct", rows.every((r) => r.labels.some((l: string) => /€/.test(l) && /kg/.test(l) && Math.abs((num(l) ?? -1) - exp[r.name]!) < 0.006)), rows.map((r) => r.labels)),
-        c("source unchanged", (await allText(p)) === before),
+        c("source unchanged (order-insensitive)", (await itemsAndRest(p, ".item")) === before),
       ];
     },
   },

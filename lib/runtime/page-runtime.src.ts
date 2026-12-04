@@ -435,8 +435,33 @@ function install(key: string): boolean {
   function struck(el: Element): boolean {
     return !!el.closest("del, s, strike, [class*=was], [class*=old-price], [class*=original], [class*=strike], [class*=compare]");
   }
+  // Hint words match by stem and by a few synonyms, so "meeting time" finds "Meets" and "credits" finds "Units".
+  const HINT_SYNONYMS: string[][] = [
+    ["time", "meet", "schedul", "when", "hour", "day", "session"],
+    ["credit", "unit"],
+    ["price", "cost"],
+    ["rating", "star", "score"],
+    ["tag", "label", "categor", "diet", "type"],
+    ["location", "room", "place", "where", "venue"],
+    ["instructor", "teacher", "professor", "lecturer", "staff"],
+  ];
+  function hintStem(w: string): string {
+    const s = w.replace(/(ings?|ed|es|s)$/, "");
+    return s.length >= 3 ? s : w;
+  }
+  function hintPattern(hint: string): RegExp | null {
+    const words = hint.toLowerCase().replace(/[^a-z0-9 ]/g, " ").split(/\s+/).filter((w) => w.length >= 2);
+    if (!words.length) return null;
+    const stems = new Set<string>();
+    for (const w of words) {
+      const st = hintStem(w);
+      stems.add(st);
+      for (const g of HINT_SYNONYMS) if (g.some((x) => st.startsWith(x) || x.startsWith(st))) for (const x of g) stems.add(x);
+    }
+    return new RegExp(`\\b(?:${Array.from(stems).join("|")})[a-z]*`, "i");
+  }
   function extractField(item: Element, kind: string, hint: string): { value: string | null; source: string | null; warning?: string } {
-    const hintRe = hint ? new RegExp(hint.replace(/[^a-z0-9 ]/gi, "").trim().split(/\s+/).join("|") || "^$", "i") : null;
+    const hintRe = hint ? hintPattern(hint) : null;
     if (kind === "title") {
       const h = item.querySelector("h1,h2,h3,h4,h5,h6") || item.querySelector("[class*=title],[class*=name],[itemprop=name]") || item.querySelector("a[href]") || item.querySelector("strong,b");
       const v = h ? visibleText(h, 200) : null;
@@ -533,6 +558,11 @@ function install(key: string): boolean {
             }
           }
         });
+      }
+      // 3. value written before its label: "12 units", "4.5 stars"
+      if (!value) {
+        const m = visibleText(item, 400).match(new RegExp(`(-?\\d+(?:[.,]\\d+)?)\\s*(?:${hintRe.source})`, "i"));
+        if (m) value = kind === "number" ? m[1]!.replace(",", ".") : clean(m[0], 60);
       }
       if (value && kind === "number") {
         const m = value.match(/-?\d+(?:\.\d+)?/);
@@ -719,6 +749,9 @@ function install(key: string): boolean {
           values[f.name] = r.value;
           if (r.warning) notes.push(`${f.name}: ${r.warning}`);
         }
+        // Built-in fields on every record: the item's visible text (keyword filters) and its main link (tables).
+        values._text = visibleText(item, 300) || null;
+        if (!("_link" in values)) values._link = extractField(item, "link", "").value;
         return { ref: refFor(item), index, hidden: !isVisible(item), values, notes } as Json;
       });
       if (g.items.length > 200) warnings.push(`truncated to 200 of ${g.items.length} items`);

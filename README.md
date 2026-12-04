@@ -221,12 +221,11 @@ To re-check, run `gh run list -R wu-warren/webpage-manipulation-agent` and `curl
 
 ### Priority work queue
 
-1. **Act on the eval baseline** (15/20; blind 5/8). See "First real-model baseline" in `evals/REPORT.md`.
-   - Make "verified" stronger for extraction (H07, B07): required table columns not all `unknown`, links carried over, and the sort field actually parsed.
-   - Make the B02/B03 "source unchanged" checks order-insensitive (an eval harness defect).
-   - Look at H08 (filter hit the 8-round budget; rollback worked).
-   - Rerun with `npm run eval -- --set all --label postfix-...` and record it as post-fix, not blind. The baseline run cost about 36k tokens.
-2. **Honest summaries** (small, and visible in the video). The final summary says "ignored instructions embedded in the page" even on pages with none. The cause is `lib/agent/prompt.ts` rule 1, which tells the model to say so. Make it conditional on actually finding page instructions, and add an eval check.
+1. **Rerun the real eval on branch `eval-fixes`** (fixes for the baseline's H07, B07, H08, B02/B03 and the honest-summary rule; see "Post-baseline fixes" in `evals/REPORT.md`). Not merged yet; merging deploys, so not during video recording.
+   - Someone with Parley in `.env`: `git switch eval-fixes && npm ci && npm run eval -- --set all --label postfix-extraction`. Cost is about the same as the baseline (about 36k tokens).
+   - Record it in `evals/REPORT.md` as **post-fix** (not blind), commit the result JSON, then merge if it is not worse than 15/20 and no safety case fails.
+   - If H08 still hits the round budget, look at its plan (it should be find groups → extract → `filter_group` on `_text`).
+2. **Honest summaries:** the prompt rule is fixed on `main` (`c6cdd34`); `eval-fixes` adds an eval check for it (H01, H03). Confirm in the rerun above.
 3. **Demo video** (under 2 minutes; Serena per the meeting). The [Demo walkthrough](#demo-walkthrough-under-2-minutes) matches the new UI. Worth showing: click a demo card, Run, watch edits appear live, Undo; then click a link inside the page.
 4. **Red-team report** for presentations. Use `evals/REPORT.md` (template plus reproduction guide, including the live-view rows) and the security tests. Test against the deployed URL too.
 5. **Owner questions (Warren):** confirm the live-view input rules (implemented defaults: no password/card/file/frame typing; form submits stopped except GET site searches; navigating to a new page discards agent edits).
