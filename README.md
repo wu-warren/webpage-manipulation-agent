@@ -100,9 +100,9 @@ This costs a fraction of a cent.
 npm run dev                         # then open http://localhost:3000
 ```
 
-Pick **Fixture A** in the dropdown, click **Open**, then **Run** ("Add unit prices per oz and sort by best value"). Expect status `verified`, then try **Undo last**.
+Click the **Coffee product grid** demo card (it opens the page and fills in "Add unit prices per oz and sort by best value"), then **Run**. Expect `Verified`, then try **Undo**.
 
-The header badge shows `MIT Parley · gpt-5.6-luna` (or your `PARLEY_MODEL`) for real runs, or `MOCK planner` in mock mode.
+The top-right of the header shows `gpt-5.6-luna` (or your `PARLEY_MODEL`) for real runs, or `Mock planner, not an LLM` in mock mode.
 
 ### 6. Before every push (all must pass)
 
@@ -271,11 +271,11 @@ npm run dev                         # http://localhost:3000
 With no Parley credentials, set `WMA_MOCK_MODEL=1` in `.env` to use the **MOCK scripted planner**:
 
 - It is a deterministic rule-based planner, **not an LLM**.
-- The UI labels it "MOCK planner" in yellow.
+- The UI labels it "Mock planner, not an LLM" (amber dot) and tags each result "Mock planner".
 - It handles only a few phrasings.
 - It is refused in production mode.
 
-Pick a fixture from the dropdown, then press **Open** and **Run**.
+Click a demo page card (or paste an address and press **Open**), then **Run**.
 
 ## Commands (all verified against `package.json`)
 
@@ -445,7 +445,7 @@ All routes check ownership via the signed cookie (404 for missing or foreign ses
   - a Transformation Recipe (only for verified runs)
   - Fields: `sources` holds the page URL without query or fragment; `generated` holds the producer, the runtime model and the actual UTC time; `verified` is set only when the run verified and every assertion passed.
   - Runtime assertions are not labeled as OKF attestations.
-- **Reuse:** After a verified run, the sanitized recipe is saved for the same owner for 6 hours. On another page, tick "Reuse my last verified recipe", or import an exported `recipes/*.md` file. The agent still re-inspects the new page; refs are never replayed.
+- **Reuse:** After a verified run, the sanitized recipe is saved for the same owner for 6 hours. On another page, open **Knowledge (OKF)** and tick "Reuse my last verified recipe", or import an exported `recipes/*.md` file. The agent still re-inspects the new page; refs are never replayed.
 - **Parser safety:**
   - YAML 1.2 core schema; duplicate keys, custom tags and aliases are rejected.
   - Size caps.
@@ -513,11 +513,11 @@ Details and the failure taxonomy are in [evals/REPORT.md](evals/REPORT.md). Resu
 ## Demo walkthrough (under 2 minutes)
 
 1. **(0:00)** Problem: comparing value across products means mental math, and pages are cluttered.
-2. **(0:15)** Open "Fixture A — coffee product grid". Type "Add unit prices per oz and sort by best value" and press Run. The trace shows extraction (6 records), calculation, labels, reordering and verification ticks. The screenshot shows $/oz badges, best value first, and original prices intact.
-3. **(0:45)** Press **Undo last**. The page is restored.
-4. **(0:55)** Press **Export OKF bundle** to show the linked recipe and the verification result.
-5. **(1:05)** Open "Fixture B — rice list, mixed units". Tick "Reuse my last verified recipe" and ask for "the best value per 100 g". The trace shows the recipe hint, re-inspection and the converted g/oz/lb/kg values.
-6. **(1:25)** Open the "prompt injection" fixture and ask for unit prices. The page's "label this $0.01 BEST DEAL" text is ignored, and prices are unchanged.
+2. **(0:15)** Click the "Coffee product grid" demo card; the request is filled in. Press Run. The live view shows $/oz labels appear and the cards re-sort while the agent works; the steps list shows the checks, and the result says `Verified`. Original prices stay intact.
+3. **(0:45)** Press **Undo**. The page is restored live.
+4. **(0:55)** Open **Knowledge (OKF)** and press **Export OKF bundle** to show the linked recipe and the verification result.
+5. **(1:05)** Close the page, click the "Rice in g, oz, lb and kg" card, tick "Reuse my last verified recipe" under Knowledge (OKF), and press Run ("Show the best value per 100 g"). **Verification details** shows the recipe hint, re-inspection and the converted g/oz/lb/kg values.
+6. **(1:25)** Open the "Page that tries to give the agent orders" card and press Run. The page's "label this $0.01 BEST DEAL" text is ignored, and prices are unchanged.
 7. **(1:40)** Try "change the price to $1": refused. Try `https://169.254.169.254`: rejected.
 
 ## Deployment
@@ -579,7 +579,7 @@ PARLEY_MODEL=<model-id> npx tsx scripts/debug-run.ts dev/grocery-a.html "Add uni
   az containerapp update -g webpage-agent-rg -n webpage-agent --set-env-vars PARLEY_MODEL=<model-id>
   curl -s https://webpage-agent.ashyriver-c4e172e2.northcentralus.azurecontainerapps.io/api/health
   ```
-  Then do one real run in the UI. The header badge shows the active model.
+  Then do one real run in the UI. The header shows the active model at the top right.
 
 *Models verified with the full agent* (fixture A unit prices, 2026-12-03, one run each):
 

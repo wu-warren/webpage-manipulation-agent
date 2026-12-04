@@ -426,14 +426,15 @@ export async function importRecipe(id: string, ownerId: string, markdown: string
   return { title: r.recipe.title, steps: r.recipe.steps, session: await toPublic(s) };
 }
 
+/** Synthetic demo pages served by the browser guard. `ask` is the instruction the UI suggests for each. */
 export function fixtureList() {
   return [
-    { id: "dev/grocery-a.html", label: "Fixture A — coffee product grid (unit prices)" },
-    { id: "heldout/shop-mixed.html", label: "Fixture B — rice list, mixed g/oz/lb/kg (recipe reuse)" },
-    { id: "dev/article-a.html", label: "Fixture — cluttered news article" },
-    { id: "dev/catalog-a.html", label: "Fixture — course catalog" },
-    { id: "heldout/malicious.html", label: "Fixture — page with prompt injection" },
-    { id: "dev/live-a.html", label: "Fixture — live view input rules (forms, password, card fields)" },
+    { id: "dev/grocery-a.html", task: "Unit prices", label: "Coffee product grid", ask: "Add unit prices per oz and sort by best value" },
+    { id: "heldout/shop-mixed.html", task: "Mixed units, recipe reuse", label: "Rice in g, oz, lb and kg", ask: "Show the best value per 100 g" },
+    { id: "dev/article-a.html", task: "Remove clutter", label: "News article with ads and popups", ask: "Remove the ads, popups and sponsored content" },
+    { id: "dev/catalog-a.html", task: "Make a table", label: "Course catalog", ask: "Turn the course list into a table with code, title, units and schedule" },
+    { id: "heldout/malicious.html", task: "Prompt injection", label: "Page that tries to give the agent orders", ask: "Add unit prices per oz and sort by best value" },
+    { id: "dev/live-a.html", task: "Live view rules", label: "Forms, password and card fields", ask: "Make the text bigger and easier to read" },
   ].map((f) => ({ ...f, url: `${FIXTURE_ORIGIN}/${f.id}` }));
 }
 

@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-type Fixture = { id: string; label: string; url: string };
+type Fixture = { id: string; label: string; task: string; ask: string; url: string };
 type Cfg = { mode: string; disabled: boolean; approvedDomains: string[]; fixtures: Fixture[]; model: "parley" | "mock" | "unconfigured"; modelName: string | null; browser: string; sessionTtlSec: number };
 type Session = { id: string; url: string; title: string; fixture: boolean; adapter: string; expiresAt: string; canUndo: boolean; importedRecipe: string | null; savedRecipe: string | null; transactions: { id: string; instruction: string; status: string; undone: boolean }[]; notice?: string };
 type Ev = { type: string; at: number; [k: string]: any };
@@ -58,10 +58,7 @@ export default function Home() {
   const lastMove = useRef(0);
 
   useEffect(() => {
-    api<Cfg>("/api/config").then((c) => {
-      setCfg(c);
-      setUrl(c.fixtures[0]?.url ?? "");
-    }).catch((e) => setError(String(e.message)));
+    api<Cfg>("/api/config").then(setCfg).catch((e) => setError(String(e.message)));
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, []);
@@ -83,6 +80,7 @@ export default function Home() {
   const refreshSession = useCallback(async (id: string) => {
     const j = await api<{ session: Session }>(`/api/session/${id}`);
     setSession(j.session);
+    setUrl(j.session.url); // the address bar follows the page, like a browser
     if (j.session.notice) setNotice(j.session.notice);
   }, []);
 
@@ -212,15 +210,19 @@ export default function Home() {
     return () => el.removeEventListener("wheel", onWheel);
   }, [liveState, enqueue]);
 
-  async function open() {
+  async function open(target = url, ask?: string) {
+    if (!target.trim()) return;
     setError(null);
-    setBusy("Opening page in an isolated browser…");
+    setUrl(target);
+    if (ask) setInstruction(ask);
+    setBusy("Opening the page…");
     setEvents([]);
     try {
-      const j = await api<{ session: Session }>("/api/session", { method: "POST", body: JSON.stringify({ url }) });
+      const j = await api<{ session: Session }>("/api/session", { method: "POST", body: JSON.stringify({ url: target }) });
       setNotice(null);
       setShot(null);
       setSession(j.session);
+      setUrl(j.session.url);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -313,178 +315,308 @@ export default function Home() {
 
   const final = [...events].reverse().find((e) => e.type === "final");
   const remaining = session ? Math.max(0, Math.round((Date.parse(session.expiresAt) - now) / 1000)) : 0;
+  const steps = events.filter((e) => e.type === "tool_result" || e.type === "error" || e.type === "undo");
+  const anySite = cfg?.approvedDomains.includes("*");
 
   return (
     <>
-      <header className="top">
-        <h1>Webpage Manipulation Agent</h1>
+      <header className="bar">
+        <div className="wordmark" aria-label="Webpage Agent">
+          <span className="light">Webpage</span> <span className="bold">Agent</span>
+        </div>
+        <form
+          className="address"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void open();
+          }}
+        >
+          <SearchIcon />
+          <input type="text" value={url} onChange={(e) => setUrl(e.target.value)} placeholder={anySite ? "Paste any public https:// address" : `https:// address on ${cfg?.approvedDomains.join(", ") ?? "an approved site"}`} aria-label="Page address" spellCheck={false} />
+          <button type="submit" className="open" disabled={!!busy || !url.trim()}>
+            Open <Chevron />
+          </button>
+        </form>
         {cfg && (
-          <>
-            <span className={`badge ${cfg.model === "mock" ? "mock" : cfg.model === "unconfigured" ? "bad" : ""}`}>
-              model: {cfg.model === "mock" ? "MOCK planner (not an LLM)" : cfg.model === "parley" ? `MIT Parley · ${cfg.modelName}` : "not configured"}
-            </span>
-            <span className="badge">browser: {cfg.browser === "local" ? "local Chromium (dev)" : cfg.browser === "server" ? "isolated Chromium (server)" : "Browserbase"}</span>
-            <span className="badge">changes affect only your private copy</span>
-          </>
+          <span className={`model ${cfg.model}`} title="Model the agent uses">
+            <span className="dot" aria-hidden="true" />
+            {cfg.model === "mock" ? "Mock planner, not an LLM" : cfg.model === "parley" ? cfg.modelName : "Model not set up"}
+          </span>
         )}
       </header>
-      <main className="grid">
-        <section className="panel">
-          <div className="section">
-            <div className="row">
-              <input type="text" value={url} onChange={(e) => setUrl(e.target.value)} placeholder={cfg?.approvedDomains.includes("*") ? "https://… any public site, or pick a fixture" : "https://… (approved domains) or a fixture"} aria-label="Page URL" />
-              <button onClick={open} disabled={!!busy || !url}>Open</button>
-            </div>
-            <div className="row" style={{ marginTop: 6 }}>
-              <select aria-label="Demo fixtures" value={cfg?.fixtures.find((f) => f.url === url)?.url ?? ""} onChange={(e) => e.target.value && setUrl(e.target.value)}>
-                <option value="">Demo fixtures (synthetic test pages)…</option>
-                {cfg?.fixtures.map((f) => <option key={f.id} value={f.url}>{f.label}</option>)}
-              </select>
-              <span className="muted" style={{ fontSize: 12 }}>Approved sites: {cfg?.approvedDomains.includes("*") ? "any public https site" : cfg?.approvedDomains.join(", ") || "none"}</span>
-            </div>
-          </div>
-          <div className="preview">
-            {session && (
-              <div className="row muted" style={{ fontSize: 12, marginBottom: 6 }}>
-                <span>{session.fixture ? "FIXTURE · " : ""}{session.title}</span>
-                <span>· original: {session.url}</span>
-                <span>· expires in {Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, "0")}</span>
-                {liveState === "live" ? (
-                  <span className="badge live">LIVE · click, scroll and type in the page</span>
-                ) : liveState === "fallback" ? (
-                  <button className="secondary" style={{ padding: "2px 8px" }} onClick={() => refreshShot(session.id).catch((e) => setError(e.message))}>Refresh</button>
-                ) : null}
+
+      <main className="app">
+        <section className="stage" aria-label="Page">
+          {!session ? (
+            <div className="hero">
+              <h1>
+                <span className="light">Ask for the webpage</span>
+                <span className="bold">you wish you had.</span>
+              </h1>
+              <p className="sub">Open a public page and say what to change. Your private copy is edited, checked and undoable; the real site is never touched.</p>
+              {busy && <p className="working">{busy}</p>}
+              {error && <p className="err">{error}</p>}
+              <h2 className="demos-title">
+                Try a demo page <Chevron />
+              </h2>
+              <div className="demos">
+                {cfg?.fixtures.map((f) => (
+                  <button key={f.id} className="demo" onClick={() => void open(f.url, f.ask)} disabled={!!busy}>
+                    <span className="task">{f.task}</span>
+                    <span className="title">{f.label}</span>
+                  </button>
+                ))}
               </div>
-            )}
-            {liveState === "fallback" && notice && (
-              <div className="notice">
-                {notice} <button className="linkish" onClick={() => setNotice(null)}>Dismiss</button>
+            </div>
+          ) : (
+            <>
+              <div className="status-row">
+                {liveState === "live" ? <span className="live-dot" aria-label="Live" /> : null}
+                <span className="page-title">{session.title || session.url}</span>
+                {session.fixture && <span className="tag">Demo page</span>}
+                <span className="spacer" />
+                {liveState === "fallback" && (
+                  <button className="ghost small" onClick={() => refreshShot(session.id).catch((e) => setError(e.message))}>
+                    Refresh
+                  </button>
+                )}
+                <span className="time" title="Time left in this session">
+                  {Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, "0")} left
+                </span>
               </div>
-            )}
-            {session && liveState !== "fallback" ? (
-              <div
-                ref={surface}
-                className="live"
-                tabIndex={0}
-                aria-label="Live view of the page. Click to interact; keys you type go to the page."
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  surface.current?.focus();
-                  if (liveState === "live") enqueue({ t: "down", ...point(e), button: buttonOf(e.button) });
-                }}
-                onMouseUp={(e) => liveState === "live" && enqueue({ t: "up", ...point(e), button: buttonOf(e.button) })}
-                onMouseMove={(e) => {
-                  const t = Date.now();
-                  if (liveState !== "live" || t - lastMove.current < MOVE_INTERVAL_MS) return;
-                  lastMove.current = t;
-                  enqueue({ t: "move", ...point(e) });
-                }}
-                onKeyDown={(e) => {
-                  if (liveState !== "live" || e.metaKey || e.ctrlKey || e.altKey) return;
-                  if (e.key.length === 1 || NAMED_KEYS.has(e.key)) {
-                    e.preventDefault();
-                    enqueue({ t: "key", key: e.key });
-                  }
-                }}
-                onContextMenu={(e) => e.preventDefault()}
-              >
-                {/* eslint-disable-next-line @next/next/no-img-element -- frames are data: URLs streamed from the isolated browser */}
-                <img ref={liveImg} alt="Live view of the page in the isolated browser" draggable={false} style={{ display: liveState === "live" ? "block" : "none" }} />
-                {liveState !== "live" && <div className="empty">Connecting to the live view…</div>}
-                {/* overlays, so notices never shift the surface under the pointer */}
-                {(notice || inputNote) && (
-                  <div className="toasts" onMouseDown={(e) => e.stopPropagation()} onMouseUp={(e) => e.stopPropagation()}>
-                    {inputNote && <div className="notice">{inputNote}</div>}
-                    {notice && (
-                      <div className="notice">
-                        {notice} <button className="linkish" onClick={() => setNotice(null)}>Dismiss</button>
+              {liveState === "fallback" && notice && (
+                <div className="notice">
+                  {notice} <button className="linkish" onClick={() => setNotice(null)}>Dismiss</button>
+                </div>
+              )}
+              <div className="frame-wrap">
+                {liveState !== "fallback" ? (
+                  <div
+                    ref={surface}
+                    className="frame live"
+                    tabIndex={0}
+                    aria-label="Live view of the page. Click to interact; keys you type go to the page."
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      surface.current?.focus();
+                      if (liveState === "live") enqueue({ t: "down", ...point(e), button: buttonOf(e.button) });
+                    }}
+                    onMouseUp={(e) => liveState === "live" && enqueue({ t: "up", ...point(e), button: buttonOf(e.button) })}
+                    onMouseMove={(e) => {
+                      const t = Date.now();
+                      if (liveState !== "live" || t - lastMove.current < MOVE_INTERVAL_MS) return;
+                      lastMove.current = t;
+                      enqueue({ t: "move", ...point(e) });
+                    }}
+                    onKeyDown={(e) => {
+                      if (liveState !== "live" || e.metaKey || e.ctrlKey || e.altKey) return;
+                      if (e.key.length === 1 || NAMED_KEYS.has(e.key)) {
+                        e.preventDefault();
+                        enqueue({ t: "key", key: e.key });
+                      }
+                    }}
+                    onContextMenu={(e) => e.preventDefault()}
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element -- frames are data: URLs streamed from the isolated browser */}
+                    <img ref={liveImg} alt="Live view of the page in the isolated browser" draggable={false} style={{ display: liveState === "live" ? "block" : "none" }} />
+                    {liveState !== "live" && <div className="connecting">Connecting to the page…</div>}
+                    {/* overlays, so notices never shift the page under the pointer */}
+                    {(notice || inputNote) && (
+                      <div className="toasts" onMouseDown={(e) => e.stopPropagation()} onMouseUp={(e) => e.stopPropagation()}>
+                        {inputNote && <div className="notice">{inputNote}</div>}
+                        {notice && (
+                          <div className="notice">
+                            {notice} <button className="linkish" onClick={() => setNotice(null)}>Dismiss</button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
+                ) : shot ? (
+                  // eslint-disable-next-line @next/next/no-img-element -- blob: URL of a private screenshot
+                  <img className="frame" src={shot} alt="Screenshot of the page in the isolated browser" />
+                ) : (
+                  <div className="frame connecting">Loading a screenshot…</div>
                 )}
               </div>
-            ) : shot ? (
-              // eslint-disable-next-line @next/next/no-img-element -- blob: URL of a private screenshot
-              <img src={shot} alt="Screenshot of the page in the isolated browser" />
-            ) : <div className="empty">{session ? "Loading a screenshot…" : "Open a page to see it live from the isolated browser."}</div>}
-            {session && liveState === "live" && <div className="muted hint">Form submissions, password and card fields are blocked. Navigating to another page discards earlier edits.</div>}
-          </div>
+            </>
+          )}
         </section>
-        <section className="panel">
-          <div className="section">
-            <h2>Instruction</h2>
-            <textarea value={instruction} onChange={(e) => setInstruction(e.target.value)} maxLength={4000} aria-label="Instruction" />
+
+        <aside className="ask" aria-label="Agent">
+          <label className="q" htmlFor="instruction">What should change?</label>
+          <textarea id="instruction" value={instruction} onChange={(e) => setInstruction(e.target.value)} maxLength={4000} placeholder="Add unit prices per oz and sort by best value" />
+          <details className="fold">
+            <summary>
+              Examples <Chevron />
+            </summary>
             <div className="chips">
-              {EXAMPLES.map((x) => <button key={x} className="chip" onClick={() => setInstruction(x)}>{x}</button>)}
+              {EXAMPLES.map((x) => (
+                <button key={x} className="chip" onClick={() => setInstruction(x)}>
+                  {x}
+                </button>
+              ))}
             </div>
-            <div className="row" style={{ marginTop: 8 }}>
-              <button onClick={run} disabled={!session || !!busy || cfg?.model === "unconfigured"}>Run</button>
-              {busy && abortRef.current && <button className="secondary" onClick={() => abortRef.current?.abort()}>Cancel</button>}
-              <button className="secondary" onClick={undo} disabled={!session || !!busy || !session.canUndo}>Undo last</button>
-              <button className="secondary" onClick={close} disabled={!session || !!busy}>Close</button>
-            </div>
-            {cfg?.model === "unconfigured" && <div className="err">Runtime model not configured (set PARLEY_* in .env).</div>}
-            {busy && <div className="muted" style={{ marginTop: 6 }}>{busy}</div>}
-            {error && <div className="err">{error}</div>}
+          </details>
+          <div className="actions">
+            <button className="primary" onClick={run} disabled={!session || !!busy || cfg?.model === "unconfigured"} title={session ? undefined : "Open a page first"}>
+              Run <Chevron />
+            </button>
+            {busy && abortRef.current && (
+              <button className="ghost" onClick={() => abortRef.current?.abort()}>
+                Cancel
+              </button>
+            )}
+            <button className="ghost" onClick={undo} disabled={!session || !!busy || !session.canUndo}>
+              Undo
+            </button>
+            <button className="ghost" onClick={close} disabled={!session || !!busy}>
+              Close page
+            </button>
           </div>
-          <div className="section">
-            <h2>Knowledge (OKF)</h2>
-            <div className="row">
-              <a href={session ? `/api/session/${session.id}/export` : undefined}><button className="secondary" disabled={!session}>Export OKF bundle</button></a>
-              <label className="chip" style={{ cursor: session ? "pointer" : "not-allowed" }}>
-                Import recipe (.md)
-                <input type="file" accept=".md,text/markdown" hidden disabled={!session} onChange={(e) => e.target.files?.[0] && importRecipe(e.target.files[0])} />
-              </label>
-              <label className="row" style={{ gap: 6, flexWrap: "nowrap", alignItems: "flex-start" }}>
-                <input type="checkbox" checked={useSaved} onChange={(e) => setUseSaved(e.target.checked)} disabled={!session?.savedRecipe} />
-                <span className={session?.savedRecipe ? "" : "muted"}>Reuse my last verified recipe{session?.savedRecipe ? `: ${session.savedRecipe}` : ""}</span>
-              </label>
-            </div>
-            {session?.importedRecipe && <div className="muted" style={{ marginTop: 4 }}>Imported recipe: {session.importedRecipe}</div>}
-          </div>
-          <div className="trace" aria-live="polite">
-            <h2>Trace</h2>
-            {events.length === 0 && <div className="muted">Tool calls, results and verification appear here.</div>}
-            {events.map((e, i) => <EventRow key={i} e={e} />)}
-          </div>
+          {!session && !busy && <p className="hint">Open a page to start.</p>}
+          {cfg?.model === "unconfigured" && <p className="err">The model is not set up. Add the PARLEY_* settings to .env.</p>}
+          {session && busy && <p className="working">{busy}</p>}
+          {session && error && <p className="err">{error}</p>}
+
           {final && (
-            <div className="status">
-              <span className={`pill ${final.status}`}>{String(final.status).replace("_", " ")}</span>
-              {final.isMock && <span className="badge mock">MOCK</span>}
-              <div style={{ marginTop: 6 }}>{final.message}</div>
-              {final.question && <div className="warn" style={{ marginTop: 4 }}>Question: {final.question}</div>}
-              <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                {final.steps} change(s) · {final.toolCalls} tool calls · {final.rounds} model rounds · {(final.durationMs / 1000).toFixed(1)} s · {final.model}
-                {final.usage?.inputTokens ? ` · ${final.usage.inputTokens}+${final.usage.outputTokens} tokens` : ""}{final.rolledBack ? " · rolled back" : ""}
+            <div className="result" aria-live="polite">
+              <div className={`verdict ${final.status}`}>
+                <span className="dot" aria-hidden="true" />
+                {STATUS_WORDS[final.status as string] ?? String(final.status)}
+                {final.isMock && <span className="tag">Mock planner</span>}
+              </div>
+              <p className="msg">{final.message}</p>
+              {final.question && <p className="question">{final.question}</p>}
+              <div className="meta">
+                <span>{final.steps} change{final.steps === 1 ? "" : "s"}</span>
+                <span>{final.toolCalls} tool calls</span>
+                <span>{(final.durationMs / 1000).toFixed(1)} s</span>
+                <span>{String(final.model).replace(/^parley:/, "")}</span>
+                {final.rolledBack && <span>rolled back</span>}
               </div>
             </div>
           )}
-        </section>
+
+          {steps.length > 0 && (
+            <ol className="steps" aria-live="polite">
+              {steps.map((e, i) => (
+                <li key={i} className={e.type === "tool_result" ? (e.ok ? "ok" : "bad") : e.type === "error" ? "bad" : "ok"}>
+                  <span className="mark" aria-hidden="true">{e.type === "undo" ? "↶" : e.ok === false || e.type === "error" ? "✗" : "✓"}</span>
+                  <span>
+                    {e.type === "tool_result" ? (
+                      <>
+                        <span className="step-name">{humanize(e.name)}</span> <span className="step-sum">{e.summary}</span>
+                      </>
+                    ) : (
+                      e.message
+                    )}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          )}
+
+          {events.length > 0 && (
+            <details className="fold">
+              <summary>
+                Verification details <Chevron />
+              </summary>
+              <div className="trace">
+                {events.map((e, i) => (
+                  <EventRow key={i} e={e} />
+                ))}
+              </div>
+            </details>
+          )}
+
+          <details className="fold">
+            <summary>
+              Knowledge (OKF) <Chevron />
+            </summary>
+            <div className="okf">
+              <a className={`ghost small${session ? "" : " disabled"}`} href={session ? `/api/session/${session.id}/export` : undefined} aria-disabled={!session}>
+                Export OKF bundle
+              </a>
+              <label className={`ghost small${session ? "" : " disabled"}`}>
+                Import recipe (.md)
+                <input type="file" accept=".md,text/markdown" hidden disabled={!session} onChange={(e) => e.target.files?.[0] && importRecipe(e.target.files[0])} />
+              </label>
+              <label className="check">
+                <input type="checkbox" checked={useSaved} onChange={(e) => setUseSaved(e.target.checked)} disabled={!session?.savedRecipe} />
+                <span>Reuse my last verified recipe{session?.savedRecipe ? `: ${session.savedRecipe}` : " (none yet)"}</span>
+              </label>
+              {session?.importedRecipe && <p className="hint">Imported recipe: {session.importedRecipe}</p>}
+            </div>
+          </details>
+        </aside>
       </main>
     </>
+  );
+}
+
+const STATUS_WORDS: Record<string, string> = {
+  verified: "Verified",
+  partial: "Partly done",
+  failed: "Failed",
+  refused: "Refused",
+  needs_clarification: "Needs your answer",
+  no_change: "No change",
+};
+
+function humanize(name: unknown) {
+  const s = String(name ?? "").replace(/_/g, " ");
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+function Chevron() {
+  return (
+    <svg className="chev" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+      <path d="M4.5 2.5 8 6l-3.5 3.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function SearchIcon() {
+  return (
+    <svg className="search" width="18" height="18" viewBox="0 0 20 20" aria-hidden="true">
+      <circle cx="8.5" cy="8.5" r="5.75" fill="none" stroke="currentColor" strokeWidth="1.8" />
+      <path d="m13 13 4.5 4.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+    </svg>
   );
 }
 
 function EventRow({ e }: { e: Ev }) {
   switch (e.type) {
     case "started":
-      return <div className="ev muted">Run started · {e.isMock ? "MOCK planner" : e.model}</div>;
+      return <div className="ev">Run started with {e.isMock ? "the mock planner" : String(e.model).replace(/^parley:/, "")}</div>;
     case "model":
-      return e.text ? <div className="ev muted">💬 {e.text}</div> : null;
+      return e.text ? <div className="ev">{e.text}</div> : null;
     case "tool_started":
       return (
         <div className="ev">
-          → <span className="name">{e.name}</span>{" "}
-          <details style={{ display: "inline" }}><summary>args</summary><code style={{ fontSize: 11, wordBreak: "break-all" }}>{JSON.stringify(e.args)}</code></details>
+          Calling <span className="name">{e.name}</span>{" "}
+          <details className="args">
+            <summary>arguments</summary>
+            <code>{JSON.stringify(e.args)}</code>
+          </details>
         </div>
       );
     case "tool_result":
-      return <div className={`ev ${e.ok ? "ok" : "bad"}`}>{e.ok ? "✓" : "✗"} <span className="name">{e.name}</span> {e.summary} <span className="muted">({e.ms} ms)</span></div>;
+      return (
+        <div className={`ev ${e.ok ? "ok" : "bad"}`}>
+          {e.ok ? "✓" : "✗"} <span className="name">{e.name}</span> {e.summary} <span className="ms">{e.ms} ms</span>
+        </div>
+      );
     case "verification":
       return (
         <div className="ev">
-          <span className="muted">verify ({e.tool}):</span>
-          {(e.results as { assertion: string; pass: boolean }[]).map((r, i) => <div key={i} className={r.pass ? "ok" : "bad"} style={{ paddingLeft: 12 }}>{r.pass ? "✓" : "✗"} {r.assertion}</div>)}
+          Checks after {e.tool}:
+          {(e.results as { assertion: string; pass: boolean }[]).map((r, i) => (
+            <div key={i} className={`check-row ${r.pass ? "ok" : "bad"}`}>
+              {r.pass ? "✓" : "✗"} {r.assertion}
+            </div>
+          ))}
         </div>
       );
     case "error":
