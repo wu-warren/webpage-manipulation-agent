@@ -6,6 +6,7 @@
  * non-enumerable, non-writable property whose name is a per-session secret nonce.
  * Hostile page scripts can still tamper with DOM prototypes; see knowledge/security/threat-model.md.
  */
+import { scanValues, numberContext, VALUE_BREAK } from "../tools/convert";
 
 type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
 
@@ -703,6 +704,147 @@ function install(key: string): boolean {
   }
   const COMPUTED_ALLOW = ["display", "visibility", "position", "color", "background-color", "font-size", "font-family", "font-weight", "line-height", "max-width", "margin", "padding", "text-align", "opacity", "z-index"];
 
+  // ---------- currency / measurement values (convert_units) ----------
+  // Text is read per block (inline elements join, so "<span>1 295</span><span>:-</span>" is one value).
+  // Each value belongs to the smallest element containing all of its text; that element gets one label.
+  const INLINE_TAGS = new Set(["A", "ABBR", "B", "BDI", "BDO", "BIG", "CITE", "CODE", "DATA", "DEL", "DFN", "EM", "FONT", "I", "INS", "KBD", "MARK", "NOBR", "Q", "S", "SAMP", "SMALL", "SPAN", "STRIKE", "STRONG", "SUB", "SUP", "TIME", "TT", "U", "VAR", "WBR"]);
+  const NO_LABEL_TAGS = /^(BODY|HTML|TABLE|THEAD|TBODY|TFOOT|TR|COLGROUP|UL|OL|DL|SELECT|OPTGROUP|OPTION|DATALIST|TEXTAREA|INPUT)$/;
+  const CONVERSION = "conversion";
+  function valueScan(root: Element, limit: number, only: Set<Element> | null) {
+    const nctx = numberContext(document.documentElement.getAttribute("lang"));
+    const shownCache = new Map<Element, boolean>();
+    // visible and not visually hidden (screen-reader-only text is 1px and clipped)
+    const shown = (el: Element) => {
+      let v = shownCache.get(el);
+      if (v === undefined) {
+        const r = el.getBoundingClientRect();
+        v = isVisible(el) && r.width > 2 && r.height > 2;
+        shownCache.set(el, v);
+      }
+      return v;
+    };
+    const boundaryCache = new Map<Element, boolean>();
+    const isBoundary = (el: Element) => {
+      let v = boundaryCache.get(el);
+      if (v === undefined) {
+        v = /^(BR|BUTTON|INPUT|SELECT|TEXTAREA|IMG|VIDEO|CANVAS|IFRAME)$/.test(el.tagName) || (!INLINE_TAGS.has(el.tagName) && !getComputedStyle(el).display.startsWith("inline"));
+        boundaryCache.set(el, v);
+      }
+      return v;
+    };
+    const blockOf = (el: Element) => {
+      let cur: Element | null = el;
+      while (cur && cur !== root && !isBoundary(cur)) cur = cur.parentElement;
+      return cur ?? root;
+    };
+    type Seg = { text: string; pieces: { node: Text; start: number }[] };
+    const owners = new Map<Element, string[]>();
+    let seg: Seg | null = null;
+    let segBlock: Element | null = null;
+    let lastParent: Element | null = null;
+    let truncated = false;
+    const flush = () => {
+      if (seg && seg.pieces.length) {
+        const s = seg;
+        for (const sp of scanValues(s.text, nctx)) {
+          const at = (pos: number) => {
+            let lo = 0, hi = s.pieces.length - 1;
+            while (lo < hi) {
+              const mid = (lo + hi + 1) >> 1;
+              if (s.pieces[mid]!.start <= pos) lo = mid;
+              else hi = mid - 1;
+            }
+            return lo;
+          };
+          let i = at(sp.start);
+          const pi = s.pieces[i]!;
+          if (sp.start >= pi.start + (pi.node.nodeValue || "").length && i < s.pieces.length - 1) i++; // started on a virtual separator
+          const a = s.pieces[i]!.node.parentElement;
+          const b = s.pieces[at(sp.end - 1)]!.node.parentElement;
+          if (!a || !b) continue;
+          const anc = new Set<Element>();
+          for (let x: Element | null = a; x; x = x.parentElement) anc.add(x);
+          let owner: Element | null = b;
+          while (owner && !anc.has(owner)) owner = owner.parentElement;
+          if (!owner) continue;
+          const list = owners.get(owner) ?? [];
+          if (list.length < 12) list.push(s.text.slice(sp.start, sp.end));
+          owners.set(owner, list);
+        }
+      }
+      seg = null;
+      segBlock = null;
+      lastParent = null;
+    };
+    const tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(n) {
+        if (n.nodeType !== 1) return NodeFilter.FILTER_ACCEPT;
+        const el = n as Element;
+        if (el.hasAttribute(GEN_ATTR) || el.namespaceURI !== "http://www.w3.org/1999/xhtml" || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|SELECT|TEXTAREA|DATALIST)$/.test(el.tagName)) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    let visited = 0;
+    let n: Node | null;
+    while ((n = tw.nextNode())) {
+      if (++visited > 60000) {
+        truncated = true;
+        break;
+      }
+      if (n.nodeType === 1) {
+        if (isBoundary(n as Element)) flush();
+        continue;
+      }
+      const t = n as Text;
+      const p = t.parentElement;
+      const v = (t.nodeValue || "").replace(/[\t\n\r\f]/g, " ");
+      if (!p || !v || !shown(p)) continue;
+      const block = blockOf(p);
+      if (seg && block !== segBlock) flush();
+      if (!seg) {
+        seg = { text: "", pieces: [] };
+        segBlock = block;
+      } else if (p !== lastParent) {
+        // between different elements: keep words and numbers apart ("Pris" + "1 295"), never join digit runs
+        const x = seg.text.slice(-1), y = v[0]!;
+        if (/\p{N}/u.test(x) && /\p{N}/u.test(y)) seg.text += VALUE_BREAK;
+        else if ((/\p{L}/u.test(x) && /[\p{L}\p{N}]/u.test(y)) || (/\p{N}/u.test(x) && /\p{L}/u.test(y))) seg.text += " ";
+      }
+      seg.pieces.push({ node: t, start: seg.text.length });
+      seg.text += v;
+      lastParent = p;
+      if (seg.text.length > 5000) flush();
+    }
+    flush();
+    // conversion labels already on the page, by the ref they belong to
+    const existing = new Map<string, { text: string; stepId: string; placed: boolean }[]>();
+    document.querySelectorAll(`[${GEN_ATTR}=${CONVERSION}]`).forEach((s) => {
+      const forRef = s.getAttribute("data-wma-for") || "";
+      const target = refs.get(forRef);
+      const placed = !!target && (s.previousSibling === target || s.parentElement === target);
+      existing.set(forRef, [...(existing.get(forRef) ?? []), { text: s.textContent || "", stepId: s.getAttribute("data-wma-step") || "", placed }]);
+    });
+    const candidates: Json[] = [];
+    let total = 0;
+    for (const [el, matches] of owners) {
+      if (NO_LABEL_TAGS.test(el.tagName) || !shown(el)) continue;
+      if (only && !only.has(el)) continue;
+      total++;
+      if (candidates.length >= limit) {
+        truncated = true;
+        continue;
+      }
+      const ref = refFor(el);
+      if (!ref) continue;
+      // the element's visible text (screen-reader-only and hidden text left out)
+      let text = "";
+      for (const tn of textNodesUnder(el)) if (tn.parentElement && !isGenerated(tn.parentElement) && shown(tn.parentElement)) text += tn.nodeValue || "";
+      const labels = existing.get(ref) ?? [];
+      candidates.push({ ref, text: clean(text, 300), matches, fp: fingerprint(el), converted: labels.length > 0, labels });
+    }
+    return { candidates, total, truncated };
+  }
+
   // ---------- tools ----------
   const tools: Record<string, (a: Record<string, any>) => Json> = {
     ping: () => ({ generation, url: location.origin + location.pathname, externalMutations }),
@@ -990,6 +1132,49 @@ function install(key: string): boolean {
       });
       commit(step);
       return { stepId: step.id, tableRef, rows: rows.length };
+    },
+
+    find_unit_values: (a) => {
+      // Read-only: elements holding a currency amount or measurement, with the matched value texts.
+      const root = a.ref ? resolve(a.ref) : document.body;
+      let only: Set<Element> | null = null;
+      const missing: string[] = [];
+      if (Array.isArray(a.refs)) {
+        only = new Set();
+        for (const r of (a.refs as unknown[]).slice(0, 300)) {
+          try {
+            only.add(resolve(r));
+          } catch {
+            missing.push(String(r).slice(0, 40));
+          }
+        }
+      }
+      const res = valueScan(root, Math.max(1, Math.min(Number(a.limit) || 300, 300)), only);
+      return {
+        page: { lang: clean(document.documentElement.getAttribute("lang"), 20) || null, hostname: location.hostname, path: location.pathname.slice(0, 200) },
+        ...res,
+        missing,
+      } as Json;
+    },
+
+    insert_conversions: (a) => {
+      // One agent-marked span per value element, right after it (inline) or as its last child (block).
+      const items = (a.items as { ref: string; text: string; title?: string }[]).slice(0, 300).map((x) => ({ el: resolve(x.ref), ref: String(x.ref), text: String(x.text).slice(0, 400), title: String(x.title ?? "").slice(0, 400) }));
+      const step = newStep(a.txId, "convert_units");
+      withMutation(() => {
+        for (const it of items) {
+          const span = document.createElement("span");
+          span.setAttribute(GEN_ATTR, CONVERSION);
+          span.setAttribute("data-wma-step", step.id);
+          span.setAttribute("data-wma-for", it.ref);
+          span.textContent = it.text;
+          if (it.title) span.setAttribute("title", it.title);
+          span.style.cssText = "display:inline-block;margin:0 0 0 6px;padding:0 5px;border-radius:4px;background:#e8eefc;color:#1f3a8a;font:600 12px/1.6 system-ui,sans-serif;letter-spacing:normal;text-transform:none;text-decoration:none;white-space:nowrap;vertical-align:middle;";
+          insert(step, span, it.el, getComputedStyle(it.el).display.startsWith("inline") ? "afterend" : "beforeend");
+        }
+      });
+      commit(step);
+      return { stepId: step.id, inserted: items.length };
     },
 
     filter_group: (a) => {

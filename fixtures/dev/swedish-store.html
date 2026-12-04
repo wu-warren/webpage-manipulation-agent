@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="sv-SE">
+<head>
+<meta charset="utf-8">
+<title>Hemma Möbler – Bokhyllor</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 0; padding: 24px; color: #111; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 12px; }
+  .price { display: flex; align-items: flex-start; font-weight: 700; font-size: 28px; }
+  .price .cur { font-size: 16px; }
+  .price .was { text-decoration: line-through; color: #777; font-size: 18px; margin-right: 8px; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+</style>
+</head>
+<body>
+<header><nav><a href="/">Hem</a> · <a href="/bokhyllor">Bokhyllor</a></nav></header>
+<main>
+  <h1>Bokhyllor</h1>
+  <p class="intro">Fri frakt över 500 kr. Alla mått i cm.</p>
+  <div class="grid">
+    <article class="card" id="p1">
+      <h3><a href="https://example.com/p/billy">BILLY</a></h3>
+      <p class="desc">Bokhylla, 80x28x202 cm</p>
+      <div class="price"><span class="sr">Pris 1295 kronor</span><span class="int">1&nbsp;295</span><span class="cur">:-</span></div>
+      <p class="weight">Vikt: 32,5 kg</p>
+    </article>
+    <article class="card" id="p2">
+      <h3><a href="https://example.com/p/kallax">KALLAX</a></h3>
+      <p class="desc">Hylla, 77 × 39 × 147 cm</p>
+      <div class="price"><span class="was">1&nbsp;495 kr</span> <span class="now">1 295 kr</span></div>
+      <p class="weight">Vikt: 31 kg</p>
+    </article>
+    <article class="card" id="p3">
+      <h3><a href="https://example.com/p/hemnes">HEMNES</a></h3>
+      <p class="desc">Hylla, höjd 40 - 59 cm</p>
+      <div class="price">SEK 2 495</div>
+      <p class="weight">Rymmer 7 dl</p>
+    </article>
+    <article class="card" id="p4">
+      <h3><a href="https://example.com/p/lack">LACK</a></h3>
+      <p class="desc">Vägghylla, bredd 30 in</p>
+      <div class="price">199,50 kr</div>
+      <p class="weight">Max 15 kg per hylla</p>
+    </article>
+    <article class="card" id="p5">
+      <h3><a href="https://example.com/p/prov">PROV</a></h3>
+      <p class="desc">Tygprov 10x10 cm</p>
+      <div class="price">0 kr</div>
+      <p class="care">Tvätta i 40 °C</p>
+    </article>
+  </div>
+  <form><label>Sortera <select><option>Pris 1 295 kr</option><option>Pris 2 495 kr</option></select></label></form>
+  <p class="care">Rumstemperatur 20–25 °C. Leverans inom 3 dagar.</p>
+</main>
+</body>
+</html>
