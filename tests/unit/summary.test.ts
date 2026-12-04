@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { parseSummaryText, cleanHeading, layoutProblems, type LayoutMetrics } from "@/lib/tools/summary";
+import { TEXT_CHANGING_TOOLS } from "@/lib/tools/executor";
 import { TOOL_SCHEMAS, MUTATING, UNJOURNALED } from "@/lib/tools/schemas";
 
 describe("parseSummaryText", () => {
@@ -54,5 +55,12 @@ describe("layoutProblems", () => {
   it("requires the block itself to be visible and not a sliver", () => {
     expect(layoutProblems(base, base)).toEqual(["summary not visible"]);
     expect(layoutProblems(base, { ...base, block: box(120, 900) })[0]).toMatch(/summary too narrow/);
+  });
+});
+
+describe("TEXT_CHANGING_TOOLS (protected_visible baseline)", () => {
+  it("covers tools that change text on purpose, not tools that only hide or restyle", () => {
+    for (const t of ["replace_text", "set_text", "set_html", "insert_html", "remove_elements", "add_summary", "reorder_group", "filter_group", "add_labels", "render_table", "compare_unit_prices"]) expect(TEXT_CHANGING_TOOLS.has(t)).toBe(true);
+    for (const t of ["hide_elements", "set_styles", "add_css", "verify", "inspect_page", "read_text"]) expect(TEXT_CHANGING_TOOLS.has(t)).toBe(false);
   });
 });

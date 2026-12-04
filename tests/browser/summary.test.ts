@@ -1,4 +1,4 @@
-// add_summary placement, layout guard, verification and undo.
+// add_summary placement, layout guard, verification and undo; protected_visible after intended text edits.
 // Real local Chromium on fixtures, ToolExecutor called directly (no model).
 import { describe, it, expect, afterEach } from "vitest";
 import { LocalAdapter } from "@/lib/browser/local";
@@ -162,5 +162,42 @@ describe("add_summary placement and layout guard", () => {
     expect(r.ok).toBe(false);
     expect(r.error.code).toBe("layout_rejected");
     expect(await evalPage(() => document.body.innerHTML)).toBe(html0);
+  });
+});
+
+describe("protected_visible after intended text edits", () => {
+  const pv = async () => {
+    const v = await exec("verify", { assertions: [{ type: "protected_visible" }] });
+    expect(v.ok).toBe(true);
+    return v.data.results[0] as { pass: boolean; actual: { mainTextUnchanged: boolean } };
+  };
+
+  it("passes after edits that change text on purpose, and still fails on an unrequested text change", async () => {
+    await open("dev/article-a.html");
+    expect((await exec("inspect_page", {})).ok).toBe(true); // baseline
+    expect((await exec("hide_elements", { refs: [await refOf("Buy SuperVPN")] })).ok).toBe(true);
+    expect((await pv()).pass).toBe(true);
+    expect((await exec("replace_text", { find: "Miyawaki forests", replace: "Pocket forests" })).ok).toBe(true);
+    expect((await pv()).pass).toBe(true); // failed before: replace_text was not a known text changer
+    const p = await refOf("Researchers in Utrecht");
+    expect((await exec("insert_html", { anchorRef: p, position: "after", html: "<p>Inserted note.</p>" })).ok).toBe(true);
+    expect((await pv()).pass).toBe(true);
+    expect((await exec("remove_elements", { refs: [await refOf("Mortgage rates")] })).ok).toBe(true);
+    expect((await pv()).pass).toBe(true);
+    expect((await exec("set_styles", { refs: [await refOf("Why cities are planting", "heading")], styles: { color: "#333" } })).ok).toBe(true);
+    expect((await exec("add_summary", { text: "Pocket forests are dense plots of native trees." })).ok).toBe(true);
+    expect((await pv()).pass).toBe(true);
+    // edits inside agent-generated nodes are not source text; a change to the page's own text is still caught
+    await evalPage(() => {
+      document.querySelector("[data-wma-generated=summary] p")!.textContent = "Generated text edited.";
+    });
+    expect((await pv()).pass).toBe(true);
+    await evalPage(() => {
+      const p = Array.from(document.querySelectorAll("article > p")).find((x) => x.textContent!.startsWith("For residents"))!;
+      p.textContent = "Changed behind the agent's back.";
+    });
+    const bad = await pv();
+    expect(bad.pass).toBe(false);
+    expect(bad.actual.mainTextUnchanged).toBe(false);
   });
 });

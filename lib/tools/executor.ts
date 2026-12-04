@@ -53,6 +53,20 @@ export function newRunState(txId: string): RunState {
 
 const sid = (p: string) => `${p}_${randomBytes(5).toString("hex")}`;
 
+/**
+ * Tools whose success may intentionally change main-content source text (edits, deletions, inserted
+ * non-generated HTML, scripts, user-like input the page reacts to). After one of them succeeds the
+ * protected_visible text baseline is re-read, so the check stays meaningful for later steps instead of
+ * being switched off for the rest of the run. Agent-generated nodes (labels, tables, summaries) are
+ * excluded from fingerprints, so add_summary never changes the baseline; it is listed for completeness.
+ * scroll/wait are listed because lazy-loaded or client-rendered content may legitimately appear after them.
+ */
+export const TEXT_CHANGING_TOOLS: ReadonlySet<string> = new Set([
+  "reorder_group", "filter_group", "add_labels", "render_table", "compare_unit_prices",
+  "replace_text", "set_text", "set_html", "insert_html", "add_summary", "remove_elements", "set_attributes",
+  "run_script", "click", "type_text", "press_key", "scroll", "wait", "undo_last_step",
+]);
+
 /** Server-internal checks (never accepted from the model: the verify schema only allows AssertionT). */
 type InternalCheck =
   | { type: "summary_block"; ref: string; heading: string; items: SummaryItem[] }
@@ -142,7 +156,10 @@ export class ToolExecutor {
         this.state.baseline = { mainFp: o.ok ? o.data[0]?.mainFp ?? null : null };
       }
       const res = await this.dispatch(name as ToolName, args);
-      if (res.ok) this.record(name as ToolName, args, res.data as any);
+      if (res.ok) {
+        this.record(name as ToolName, args, res.data as any);
+        if (TEXT_CHANGING_TOOLS.has(name) && this.state.baseline) await this.rebaseline();
+      }
       return res;
     } catch (e) {
       return err("tool_exception", String((e as Error).message || e).split("\n")[0]!.slice(0, 300));
@@ -575,6 +592,12 @@ export class ToolExecutor {
     if (name !== "verify") this.state.usedSteps.push({ tool: name, args: keep });
   }
 
+  /** Accept the current main-content text as the reference for later protected_visible checks. */
+  private async rebaseline() {
+    const o = await this.rt<any[]>("observe", { queries: [{ type: "page" }] });
+    this.state.baseline = { mainFp: o.ok ? o.data[0]?.mainFp ?? null : null };
+  }
+
   private safeUrl(): string {
     const u = this.page.url();
     return u.length > 300 ? u.slice(0, 300) + "…" : u;
@@ -764,12 +787,10 @@ export class ToolExecutor {
           const o = await this.rt<any[]>("observe", { queries: [{ type: "page" }] });
           const ob = o.ok ? o.data[0] : null;
           const mainOk = ob?.ok && ob.mainVisible !== false;
-          // Labels, reordering, filtering and tables intentionally change main-content text; after any of them
-          // (in this tool call or an earlier committed step) the fingerprint check no longer applies.
-          const textChangers = new Set(["reorder_group", "filter_group", "add_labels", "render_table", "compare_unit_prices"]);
-          const intended = textChangers.has(tool) || this.state.steps.some((s) => textChangers.has(s.tool));
-          const mainSame = !this.state.baseline?.mainFp || !ob?.mainFp || ob.mainFp === this.state.baseline.mainFp || intended;
-          push("protected_visible(main content visible)", !!mainOk && !!mainSame, "main visible & unchanged text", ob?.ok ? { mainVisible: ob.mainVisible, mainTextUnchanged: mainSame } : ob?.error);
+          // The baseline is the main text at the start of the run, re-read after every successful
+          // TEXT_CHANGING_TOOLS call, so intended edits pass and unintended text changes still fail.
+          const mainSame = !this.state.baseline?.mainFp || !ob?.mainFp || ob.mainFp === this.state.baseline.mainFp;
+          push("protected_visible(main content visible)", !!mainOk && !!mainSame, "main visible & text unchanged except by intended edits", ob?.ok ? { mainVisible: ob.mainVisible, mainTextUnchanged: mainSame } : ob?.error);
           break;
         }
         case "summary_block": {
