@@ -171,6 +171,15 @@ export const TOOL_SCHEMAS = {
       hideOriginal: z.boolean().optional().describe("hide the original repeated group after the table is built (reversible)"),
     })
     .strict(),
+  convert_units: z
+    .object({
+      ref: Ref.optional().describe("limit to this element; omit for the whole page"),
+      targetCurrency: z.string().regex(/^[A-Za-z]{3}$/, "ISO 4217 code like USD").optional().describe("show prices in this currency (ISO code, e.g. USD)"),
+      sourceCurrency: z.string().regex(/^[A-Za-z]{3}$/, "ISO 4217 code like SEK").optional().describe("currency of the page's prices; only needed when the tool reports an ambiguous symbol (kr, $, ¥)"),
+      system: z.enum(["imperial", "metric"]).optional().describe("imperial = US customary units (in, ft, mi, oz, lb, tsp, tbsp, cups, qt, gal, °F)"),
+      kinds: z.array(z.enum(["currency", "length", "mass", "volume", "temperature"])).min(1).max(5).optional().describe("default: currency if targetCurrency is given, every measurement kind if system is given"),
+    })
+    .strict(),
   verify: z.object({ assertions: z.array(Assertion).min(1).max(20) }).strict(),
   undo_last_step: z.object({ reason: z.string().max(200) }).strict(),
   finish: z
@@ -185,7 +194,7 @@ export const TOOL_SCHEMAS = {
 export type ToolName = keyof typeof TOOL_SCHEMAS;
 export const TOOL_NAMES = Object.keys(TOOL_SCHEMAS) as ToolName[];
 export const MUTATING: ReadonlySet<ToolName> = new Set([
-  "compare_unit_prices", "hide_elements", "set_styles", "readability", "add_labels", "reorder_group", "filter_group", "render_table",
+  "compare_unit_prices", "hide_elements", "set_styles", "readability", "add_labels", "reorder_group", "filter_group", "render_table", "convert_units",
   "replace_text", "translate_page", "convert_recipe_units", "block_ads", "set_text", "set_html", "insert_html", "add_summary", "remove_elements", "set_attributes", "add_css", "reduce_motion", "run_script",
   "click", "type_text", "press_key", "navigate", "go_back", "go_forward", "reload",
 ]);
@@ -235,6 +244,8 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   reorder_group: "Reorder the actual items of a group (keeps original nodes). Use calcId to sort by unit price (unrankable items go last) or datasetId+sortBy for a field. Refused if the sort field could not be read for most items: re-extract it first.",
   filter_group: "Show only matching items of a group, hiding others reversibly. Use datasetId+where for data-driven filters; for a word that appears on the items (e.g. a 'vegetarian' tag) use where {field:'_text', op:'contains'}.",
   render_table: "Insert an agent-generated table built from a dataset (safe text + validated links) before/after an anchor. Optional sort, filter and unit-price column. Item links are carried over automatically. Refused if a column is unknown for every row or the sort field is unread for most rows: re-extract with a better hint, or leave the column out and say so.",
+  convert_units:
+    "Convert prices to another currency and/or measurements (length, weight, volume, temperature; sizes like 80x28x202 cm; ranges) to imperial (US) or metric units. Code finds and parses every value (any locale format), converts with exact unit factors and the bundled, dated ECB euro reference rates (no rate is ever chosen by you), and adds a marked '≈ …' label next to each original, which stays unchanged. Verified and undoable. Reports skipped values (ambiguous, unsupported, already in the target units).",
   verify: "Independently re-check the live DOM: hidden/visible, removed, style, text_count, labels_present, sorted_by_unit_price, source_unchanged, table_rows, protected_visible, text_not_clipped, motion_stopped (DOM counts + screenshots).",
   undo_last_step: "Revert the most recent change made in this run (use when a result is wrong).",
   finish: "End the run. outcome=done after the change is made; needs_clarification to ask ONE question; cannot_do only if it is technically impossible.",

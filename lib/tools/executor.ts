@@ -23,6 +23,27 @@ export interface ExecutorOptions {
   translateLimits?: Partial<TranslateLimits>;
 }
 
+import { planConversions, supportedCurrencies, type ConversionPlan, type Kind, type PlanOptions, type ValueCandidate } from "./convert";
+import { FX_SNAPSHOT } from "./fx-rates";
+
+interface ValueScan {
+  page: { lang: string | null; hostname: string; path: string };
+  candidates: (ValueCandidate & { fp: string; labels: { text: string; stepId: string; placed: boolean }[] })[];
+  total: number;
+  truncated: boolean;
+  missing: string[];
+}
+
+function summarizeSkipped(skipped: ConversionPlan["skipped"]) {
+  const byReason: Record<string, number> = {};
+  const examples: { text: string; reason: string }[] = [];
+  for (const s of skipped) {
+    byReason[s.code] = (byReason[s.code] ?? 0) + 1;
+    if (examples.length < 8 && byReason[s.code]! <= 2) examples.push({ text: s.text.slice(0, 60), reason: s.reason.slice(0, 160) });
+  }
+  return { total: skipped.length, byReason, examples };
+}
+
 export interface ToolResult { ok: boolean; data?: unknown; error?: { code: string; message: string }; warnings?: string[] }
 
 export interface Dataset {
@@ -538,6 +559,9 @@ export class ToolExecutor {
         return v;
       }
 
+      case "convert_units":
+        return this.convertUnits(a);
+
       case "replace_text": {
         const r = await this.rt<{ stepId: string; replaced: number; truncatedAtMax: boolean; samples: unknown[] }>("replace_text", { ...a, txId: tx });
         if (!r.ok) return r;
@@ -1012,6 +1036,89 @@ export class ToolExecutor {
       const el = o?.ok ? o.data[i] : null;
       return { x: ox + r.x, y: oy + r.y, width: r.width, height: r.height, element: el?.ok ? { ref: el.ref, tag: el.tag, desc: el.desc, text: el.text, frozenImageFrame: el.frozenImageFrame } : null };
     });
+  }
+
+  /** convert_units: code finds, parses and converts every value; labels go next to the originals, then an independent re-read verifies them. */
+  private async convertUnits(a: { ref?: string; targetCurrency?: string; sourceCurrency?: string; system?: "imperial" | "metric"; kinds?: Kind[] }): Promise<ToolResult> {
+    const target = a.targetCurrency?.toUpperCase();
+    const source = a.sourceCurrency?.toUpperCase();
+    const supported = supportedCurrencies();
+    for (const [k, c] of [["targetCurrency", target], ["sourceCurrency", source]] as const) {
+      if (c && !supported.includes(c)) return err("unsupported_currency", `${k} ${c} is not in the bundled ECB reference rates (${FX_SNAPSHOT.date}). Supported: ${supported.join(", ")}`);
+    }
+    const measures: Kind[] = ["length", "mass", "volume", "temperature"];
+    const kinds: Kind[] = a.kinds ?? [...(target ? (["currency"] as Kind[]) : []), ...(a.system ? measures : [])];
+    if (!kinds.length) return err("invalid_args", "Pass targetCurrency (ISO code, e.g. USD) and/or system (imperial or metric).");
+    if (kinds.includes("currency") && !target) return err("invalid_args", "kinds includes currency: pass targetCurrency (ISO code, e.g. USD).");
+    if (kinds.some((k) => k !== "currency") && !a.system) return err("invalid_args", "kinds includes measurements: pass system (imperial or metric).");
+
+    const scan = await this.rt<ValueScan>("find_unit_values", { ref: a.ref, limit: 300 });
+    if (!scan.ok) return scan;
+    const opts: PlanOptions = { kinds, targetCurrency: target, sourceCurrency: source, system: a.system, page: scan.data.page };
+    const plan = planConversions(scan.data.candidates, opts);
+    const skipped = summarizeSkipped(plan.skipped);
+    if (plan.ambiguity && kinds.includes("currency") && plan.converted.currency === 0) {
+      return {
+        ok: false,
+        error: { code: "ambiguous_currency", message: `Nothing changed. ${plan.ambiguity.reason}. If the page or the user states the currency, call convert_units again with sourceCurrency (ISO code${plan.ambiguity.candidates.length ? `, one of ${plan.ambiguity.candidates.join(", ")}` : ""}); otherwise ask the user.` },
+        data: { skipped },
+      };
+    }
+    if (!plan.items.length) {
+      return { ok: false, error: { code: "nothing_to_convert", message: `Nothing to convert: ${scan.data.total} element(s) with values scanned, none convertible for kinds ${kinds.join(", ")}.` }, data: { skipped } };
+    }
+    const baseline = new Map(scan.data.candidates.map((c) => [c.ref, c.fp]));
+    const ins = await this.rt<{ stepId: string; inserted: number }>("insert_conversions", { items: plan.items.map((i) => ({ ref: i.ref, text: i.label, title: i.title })), txId: this.state.txId });
+    if (!ins.ok) return ins;
+    const stepId = ins.data.stepId;
+
+    // Independent check: re-read every original value from the live DOM, re-parse and recompute it,
+    // and compare with the label actually on the page; original value text must be unchanged.
+    const results: VerificationRecord[] = [];
+    const push = (assertion: string, pass: boolean, expected: unknown, actual: unknown) => results.push({ tool: "convert_units", assertion, pass, expected, actual });
+    const re = await this.rt<ValueScan>("find_unit_values", { ref: a.ref, refs: plan.items.map((i) => i.ref), limit: 300 });
+    if (!re.ok) push("conversion_labels", false, "page readable", re.error.code);
+    else {
+      const byRef = new Map(re.data.candidates.map((c) => [c.ref, c]));
+      const fresh = new Map(planConversions(re.data.candidates.map((c) => ({ ...c, converted: false })), { ...opts, page: re.data.page }).items.map((i) => [i.ref, i.label]));
+      const bad: string[] = [];
+      let changed = 0;
+      for (const it of plan.items) {
+        const c = byRef.get(it.ref);
+        const mine = c?.labels.filter((l) => l.stepId === stepId) ?? [];
+        const want = fresh.get(it.ref);
+        if (!c) bad.push(`${it.ref}: value no longer on the page`);
+        else if (want !== it.label) bad.push(`${it.ref}: recomputed ${JSON.stringify(want ?? null)}, planned ${JSON.stringify(it.label)}`);
+        else if (mine.length !== 1 || mine[0]!.text !== want || !mine[0]!.placed) bad.push(`${it.ref}: label on page ${JSON.stringify(mine.map((m) => m.text))}${mine.length === 1 && !mine[0]!.placed ? " (moved)" : ""}`);
+        if (!c || c.fp !== baseline.get(it.ref)) changed++;
+      }
+      push(`conversion_labels(${plan.items.length})`, bad.length === 0, `${plan.items.length} labels equal to values recomputed from the live DOM`, bad.length ? `${bad.length} wrong: ${bad.slice(0, 3).join("; ")}` : "all match");
+      push("source_unchanged(converted values)", changed === 0, "original value text unchanged", `${changed} changed`);
+    }
+    this.state.verifications.push(...results);
+    const failed = results.filter((r) => !r.pass);
+    if (failed.length) {
+      const u = await this.rt<{ ok: boolean }[]>("undo_steps", { stepIds: [stepId] });
+      const rolledBack = u.ok && u.data.every((x) => x.ok);
+      return { ok: false, error: { code: "verification_failed", message: `Change rolled back${rolledBack ? "" : " (with conflicts)"}: ` + failed.map((f) => `${f.assertion}: ${JSON.stringify(f.actual)}`).join("; ").slice(0, 600) }, data: { results } };
+    }
+    const total = Object.values(plan.converted).reduce((x, y) => x + y, 0);
+    const byKind = Object.fromEntries(Object.entries(plan.converted).filter(([, n]) => n > 0));
+    const summary = `converted ${total} value(s) (${Object.entries(byKind).map(([k, n]) => `${k} ${n}`).join(", ")}) with ${plan.items.length} label(s); skipped ${skipped.total}`;
+    this.state.steps.push({ stepId, tool: "convert_units", summary, verified: true });
+    return {
+      ok: true,
+      data: {
+        stepId,
+        summary,
+        converted: { total, byKind },
+        skipped,
+        examples: plan.items.slice(0, 8).map((i) => i.parts.map((p) => `${p.source} → ${p.target}`).join("; ")),
+        rates: plan.rates.length ? { source: plan.snapshot.source, url: plan.snapshot.sourceUrl, date: plan.snapshot.date, used: plan.rates.map((r) => `1 ${r.from} = ${r.rate.toPrecision(6)} ${r.to}`) } : undefined,
+        truncated: scan.data.truncated ? "page too large: values beyond the scan limits (300 value elements) were not converted" : undefined,
+        verified: results.map((r) => `${r.assertion}: pass`),
+      },
+    };
   }
 
   private async groupParentRef(groupRef: string): Promise<string | null> {
