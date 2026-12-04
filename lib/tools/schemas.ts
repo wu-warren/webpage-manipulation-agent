@@ -83,6 +83,13 @@ export const TOOL_SCHEMAS = {
   set_text: z.object({ ref: Ref, text: z.string().max(50000) }).strict(),
   set_html: z.object({ ref: Ref, html: z.string().max(100000) }).strict(),
   insert_html: z.object({ anchorRef: Ref, position: z.enum(["before", "after", "prepend", "append"]), html: z.string().min(1).max(100000) }).strict(),
+  add_summary: z
+    .object({
+      text: z.string().min(1).max(1500).describe('plain text grounded only in this page; one paragraph per line; lines starting with "- " become bullets'),
+      heading: z.string().min(1).max(60).optional().describe('default "Summary"'),
+      anchorRef: Ref.optional().describe("insert before this element; omit to place it at the start of the article body"),
+    })
+    .strict(),
   remove_elements: z.object({ refs: z.array(Ref).min(1).max(500) }).strict(),
   set_attributes: z
     .object({ ref: Ref, attributes: z.record(z.string().regex(/^[a-zA-Z_:][a-zA-Z0-9_:.-]{0,60}$/), z.string().max(20000).nullable()).describe("value null removes the attribute") })
@@ -141,7 +148,7 @@ export type ToolName = keyof typeof TOOL_SCHEMAS;
 export const TOOL_NAMES = Object.keys(TOOL_SCHEMAS) as ToolName[];
 export const MUTATING: ReadonlySet<ToolName> = new Set([
   "compare_unit_prices", "hide_elements", "set_styles", "add_labels", "reorder_group", "filter_group", "render_table",
-  "replace_text", "set_text", "set_html", "insert_html", "remove_elements", "set_attributes", "add_css", "run_script",
+  "replace_text", "set_text", "set_html", "insert_html", "add_summary", "remove_elements", "set_attributes", "add_css", "run_script",
   "click", "type_text", "press_key", "navigate", "go_back", "go_forward", "reload",
 ]);
 /** Tools whose effects the undo journal cannot reverse. */
@@ -162,7 +169,9 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   replace_text: "Edit existing page text in place: find text (literal, or regex=true) and replace it, across the whole page or within ref. Works across inline tags (links, bold). Use this for rewording, translating, correcting or changing any text, numbers or prices. Reversible.",
   set_text: "Replace ALL content of an element with plain text (drops its child elements). Reversible.",
   set_html: "Replace the inner HTML of an element (rewrite a section, restructure content). Scripts inside are not executed. Reversible.",
-  insert_html: "Insert new HTML before/after/inside (prepend/append) an anchor element: new paragraphs, banners, summaries, images, lists. Returns refs of inserted elements. Reversible.",
+  insert_html: "Insert new HTML before/after/inside (prepend/append) an anchor element: new paragraphs, banners, images, lists. Returns refs of inserted elements. Reversible. For summaries use add_summary.",
+  add_summary:
+    "Add a summary / TL;DR / key-points box at the top of the article body. text = plain text you wrote from the page's own content (read_text first); one paragraph per line, lines starting with '- ' become bullets. Placed in normal page flow (never beside the title), layout-checked, marked as generated, verified and undoable. anchorRef optional (inserted before it).",
   remove_elements: "Delete elements from the DOM entirely (unlike hide). Reversible.",
   set_attributes: "Set or remove attributes (href, src, alt, class, id, title, contenteditable, aria-*, data-*...). null removes. Reversible.",
   add_css: "Add a page-wide stylesheet (selectors, :hover, @media, dark mode, fonts, layout). Best for sweeping visual changes. Reversible.",

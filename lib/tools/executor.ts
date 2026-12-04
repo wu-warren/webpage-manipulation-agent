@@ -7,6 +7,7 @@ import { TOOL_SCHEMAS, MUTATING, UNJOURNALED, type ToolName, type AssertionT, ty
 import { checkUrlSyntax, normalizeUrlInput } from "../security/urls";
 import { calculateUnitPrices, parsePrice, parseQuantity, type TargetUnit } from "./units";
 import { styleMatches } from "./style-match";
+import { parseSummaryText, cleanHeading, layoutProblems, SUMMARY_MAX_ITEMS, type SummaryItem, type LayoutMetrics } from "./summary";
 
 export interface ToolResult { ok: boolean; data?: unknown; error?: { code: string; message: string }; warnings?: string[] }
 
@@ -51,6 +52,13 @@ export function newRunState(txId: string): RunState {
 }
 
 const sid = (p: string) => `${p}_${randomBytes(5).toString("hex")}`;
+
+/** Server-internal checks (never accepted from the model: the verify schema only allows AssertionT). */
+type InternalCheck =
+  | { type: "summary_block"; ref: string; heading: string; items: SummaryItem[] }
+  | { type: "main_text_unchanged"; mainFp: string | null }
+  | { type: "layout_guard"; ref: string; before: LayoutMetrics };
+type Check = AssertionT | InternalCheck;
 
 function err(code: string, message: string): ToolResult {
   return { ok: false, error: { code, message } };
@@ -122,7 +130,7 @@ export class ToolExecutor {
     if (!(name in TOOL_SCHEMAS) || name === "finish") return err("unknown_tool", `Unknown tool ${name}`);
     // Models often send "" or null for optional refs; treat that as "not given".
     const cleaned = rawArgs && typeof rawArgs === "object" ? { ...(rawArgs as Record<string, unknown>) } : {};
-    for (const k of ["ref", "within", "groupRef"]) if (cleaned[k] === "" || cleaned[k] === null) delete cleaned[k];
+    for (const k of ["ref", "within", "groupRef", "anchorRef"]) if (cleaned[k] === "" || cleaned[k] === null) delete cleaned[k];
     const parsed = TOOL_SCHEMAS[name as ToolName].safeParse(cleaned);
     if (!parsed.success) {
       return err("invalid_args", parsed.error.issues.slice(0, 5).map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; "));
@@ -386,6 +394,35 @@ export class ToolExecutor {
         return this.autoVerify(name, r.data.stepId, `inserted ${r.data.insertedRefs.length} element(s)`, [], { insertedRefs: r.data.insertedRefs });
       }
 
+      case "add_summary": {
+        const heading = cleanHeading(a.heading);
+        const parsed = parseSummaryText(a.text);
+        const items = parsed.slice(0, SUMMARY_MAX_ITEMS);
+        if (!items.length) return err("invalid_args", "text has no content");
+        const pre = await this.rt<any[]>("observe", { queries: [{ type: "page" }] });
+        const mainFp: string | null = pre.ok ? pre.data[0]?.mainFp ?? null : null;
+        const r = await this.rt<{ stepId: string; summaryRef: string; placement: { label: string; container: string; before: string | null }; rejected: { placement: string; reason: string }[]; layoutBefore: LayoutMetrics }>("add_summary", { heading, items, anchorRef: a.anchorRef, txId: tx });
+        if (!r.ok) return r;
+        const d = r.data;
+        const res = await this.autoVerify(
+          name,
+          d.stepId,
+          `added a ${items.length}-item summary (${d.placement.label})`,
+          [
+            { type: "summary_block", ref: d.summaryRef, heading, items },
+            { type: "main_text_unchanged", mainFp },
+            { type: "protected_visible" },
+            { type: "layout_guard", ref: d.summaryRef, before: d.layoutBefore },
+          ],
+          { summaryRef: d.summaryRef, placement: d.placement, rejectedPlacements: d.rejected },
+        );
+        const warnings: string[] = [];
+        if (parsed.length > items.length) warnings.push(`only the first ${SUMMARY_MAX_ITEMS} lines were used`);
+        if (a.anchorRef && d.placement.label !== "before the given anchor") warnings.push(`anchorRef was not used: ${d.rejected[0]?.reason ?? "rejected"}`);
+        if (warnings.length) res.warnings = warnings;
+        return res;
+      }
+
       case "remove_elements": {
         const r = await this.rt<{ stepId: string; removed: number }>("remove_elements", { ...a, txId: tx });
         if (!r.ok) return r;
@@ -532,6 +569,7 @@ export class ToolExecutor {
     const keep: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(args ?? {})) {
       if (/ref|Refs|Id$|items|reason|caption/i.test(k)) continue;
+      if (name === "add_summary" && k === "text") continue; // page-specific wording, not a reusable intent
       keep[k] = v;
     }
     if (name !== "verify") this.state.usedSteps.push({ tool: name, args: keep });
@@ -579,7 +617,7 @@ export class ToolExecutor {
     return out;
   }
 
-  private async autoVerify(tool: ToolName, stepId: string, summary: string, checks: AssertionT[], extra?: unknown, order?: { groupRef: string; expectedOrder: string[] }, table?: { rows: Record<string, { text: string; href?: string } | null>[]; columns: string[] }): Promise<ToolResult> {
+  private async autoVerify(tool: ToolName, stepId: string, summary: string, checks: Check[], extra?: unknown, order?: { groupRef: string; expectedOrder: string[] }, table?: { rows: Record<string, { text: string; href?: string } | null>[]; columns: string[] }): Promise<ToolResult> {
     const results = await this.runAssertions(checks, tool, order, table);
     const failed = results.filter((r) => !r.pass);
     if (failed.length) {
@@ -591,7 +629,7 @@ export class ToolExecutor {
     return { ok: true, data: { stepId, summary, verified: results.map((r) => `${r.assertion}: pass`), ...(extra && typeof extra === "object" ? extra : {}) } };
   }
 
-  async runAssertions(checks: AssertionT[], tool: string, order?: { groupRef: string; expectedOrder: string[] }, table?: { rows: Record<string, { text: string; href?: string } | null>[]; columns: string[] }) {
+  async runAssertions(checks: Check[], tool: string, order?: { groupRef: string; expectedOrder: string[] }, table?: { rows: Record<string, { text: string; href?: string } | null>[]; columns: string[] }) {
     const out: VerificationRecord[] = [];
     const push = (assertion: string, pass: boolean, expected: unknown, actual: unknown) => out.push({ tool, assertion, pass, expected, actual });
     for (const c of checks) {
@@ -732,6 +770,29 @@ export class ToolExecutor {
           const intended = textChangers.has(tool) || this.state.steps.some((s) => textChangers.has(s.tool));
           const mainSame = !this.state.baseline?.mainFp || !ob?.mainFp || ob.mainFp === this.state.baseline.mainFp || intended;
           push("protected_visible(main content visible)", !!mainOk && !!mainSame, "main visible & unchanged text", ob?.ok ? { mainVisible: ob.mainVisible, mainTextUnchanged: mainSame } : ob?.error);
+          break;
+        }
+        case "summary_block": {
+          const o = await this.rt<any[]>("observe", { queries: [{ type: "summary", ref: c.ref }] });
+          const ob = o.ok ? o.data[0] : null;
+          const got = ob?.ok ? (ob.items as SummaryItem[]) : [];
+          const sameItems = got.length === c.items.length && got.every((x, i) => x.kind === c.items[i]!.kind && x.text === c.items[i]!.text);
+          const pass = !!ob?.ok && ob.visible === true && ob.kind === "summary" && ob.heading === c.heading && sameItems && !!ob.note;
+          push("summary_block(visible, exact text)", pass, `visible "${c.heading}" block with ${c.items.length} item(s) exactly as requested`, ob?.ok ? { visible: ob.visible, heading: ob.heading, items: got.length, textMatches: sameItems, note: !!ob.note } : ob?.error ?? "error");
+          break;
+        }
+        case "main_text_unchanged": {
+          const o = await this.rt<any[]>("observe", { queries: [{ type: "page" }] });
+          const ob = o.ok ? o.data[0] : null;
+          const pass = !!ob?.ok && (ob.mainFp ?? null) === c.mainFp;
+          push("main_text_unchanged(source text)", pass, c.mainFp ? "same main-content fingerprint as before the step" : "no main content detected", ob?.ok ? (pass ? "unchanged" : "changed") : ob?.error ?? "error");
+          break;
+        }
+        case "layout_guard": {
+          const o = await this.rt<any[]>("observe", { queries: [{ type: "layout", ref: c.ref }] });
+          const ob = o.ok ? o.data[0] : null;
+          const problems = ob?.ok && ob.metrics ? layoutProblems(c.before, ob.metrics as LayoutMetrics) : ["could not measure layout"];
+          push("layout_guard(title, main and neighbours not squeezed)", problems.length === 0, "no element narrowed below 80% or wrapped, no sideways scroll", problems.length ? problems.join("; ") : "ok");
           break;
         }
       }

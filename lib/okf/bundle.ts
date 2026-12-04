@@ -37,6 +37,7 @@ const mdEscape = (s: string) => s.replace(/[|\\`*_[\]<>]/g, (c) => "\\" + c).rep
 function intentOf(run: ExportRun): string | null {
   const tools = new Set(run.steps.map((s) => s.tool));
   if (run.usedSteps.some((u) => u.tool === "calculate_unit_prices" || u.tool === "compare_unit_prices")) return "unit_price";
+  if (tools.has("add_summary")) return "summary";
   if (tools.has("render_table")) return "table";
   if (tools.has("filter_group")) return "filter";
   if (tools.has("set_styles")) return "readability";

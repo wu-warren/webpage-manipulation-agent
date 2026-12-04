@@ -6,6 +6,7 @@
  * non-enumerable, non-writable property whose name is a per-session secret nonce.
  * Hostile page scripts can still tamper with DOM prototypes; see knowledge/security/threat-model.md.
  */
+import { layoutProblems, type LayoutBox, type LayoutMetrics } from "../tools/summary";
 
 type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
 
@@ -701,6 +702,167 @@ function install(key: string): boolean {
       b = lum(bg);
     return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
   }
+  // ---------- summary placement ----------
+  // A generated summary must sit in normal block flow: never as a flex/grid item next to the title.
+  function cssVisible(el: Element): boolean {
+    if (!el.isConnected) return false;
+    const he = el as HTMLElement;
+    return typeof he.checkVisibility !== "function" || he.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+  }
+  function boxOf(el: Element | null): LayoutBox | null {
+    if (!el || !cssVisible(el)) return null;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    const lh = parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) || 16) * 1.2;
+    return { w: Math.round(r.width), h: Math.round(r.height), lines: Math.max(1, Math.round(r.height / lh)) };
+  }
+  function pageH1(): Element | null {
+    return Array.from(document.querySelectorAll("h1")).find((h) => !isGenerated(h) && isVisible(h)) ?? null;
+  }
+  function layoutMetrics(parent: Element, block: Element | null): LayoutMetrics {
+    return {
+      h1: boxOf(pageH1()),
+      main: boxOf(mainContent()),
+      parent: boxOf(parent),
+      siblings: Array.from(parent.children).filter((c) => !isGenerated(c) && isVisible(c)).slice(0, 30).map((c) => Math.round(c.getBoundingClientRect().width)),
+      block: block && isVisible(block) ? boxOf(block) : null,
+      scrollW: document.documentElement.scrollWidth,
+      clientW: document.documentElement.clientWidth,
+    };
+  }
+  /** Why a block child would not lay out as a full-width block here (null = fine). */
+  function rowLayout(el: Element): string | null {
+    const cs = getComputedStyle(el);
+    const d = cs.display;
+    if (/flex/.test(d) && !cs.flexDirection.startsWith("column")) return "a flex row";
+    if (/grid/.test(d)) return "a grid";
+    if (/^(inline|contents|none|ruby)$/.test(d) || /^(inline-)?table($|-(row|column|header|footer|caption))/.test(d)) return `display:${d}`;
+    return null;
+  }
+  function unsuitableParent(el: Element | null): string | null {
+    if (!el || el === document.documentElement || !document.body || !document.body.contains(el)) return "not in the page body";
+    if (isGenerated(el)) return "inside generated content";
+    if (/^(P|H[1-6]|A|BUTTON|LABEL|UL|OL|DL|TABLE|THEAD|TBODY|TFOOT|TR|SELECT|OPTION|TEXTAREA|PRE|PICTURE|SUMMARY|svg)$/.test(el.tagName)) return `<${el.tagName.toLowerCase()}> cannot hold a block`;
+    if (!cssVisible(el)) return "container is hidden";
+    const row = rowLayout(el);
+    if (row) return `container is ${row}`;
+    for (let cur: Element | null = el; cur && cur !== document.body; cur = cur.parentElement) {
+      const pos = getComputedStyle(cur).position;
+      if (pos === "fixed" || pos === "sticky") return `inside a ${pos} region`;
+    }
+    return null;
+  }
+  function firstSubstantialParagraph(root: Element): Element | null {
+    const skip = "table, figure, aside, nav, header, footer, blockquote, dialog, form, li, [role=note], [role=navigation], [role=complementary], [role=dialog]";
+    let fallback: Element | null = null;
+    for (const p of Array.from(root.querySelectorAll("p")).slice(0, 400)) {
+      if (isGenerated(p) || !isVisible(p)) continue;
+      const blocker = p.parentElement?.closest(skip);
+      if (blocker && blocker !== root && root.contains(blocker)) continue;
+      const len = sourceText(p).length;
+      if (len >= 80) return p;
+      if (!fallback && len >= 25) fallback = p;
+    }
+    return fallback;
+  }
+  /** First visible child, skipping leading title blocks (so the summary goes below the h1, not above it). */
+  function firstContentChild(container: Element, h1: Element | null): Element | null {
+    let leading = true;
+    for (const c of Array.from(container.children)) {
+      if (isGenerated(c) || !isVisible(c)) continue;
+      if (leading && ((h1 && c.contains(h1)) || /^(HEADER|HGROUP)$/.test(c.tagName))) continue;
+      leading = false;
+      return c;
+    }
+    return null;
+  }
+  interface Placement { parent: Element; before: Element | null; label: string }
+  function summaryPlacements(anchor: Element | null): Placement[] {
+    const out: Placement[] = [];
+    const add = (parent: Element | null, before: Element | null, label: string) => {
+      if (parent && !out.some((c) => c.parent === parent && c.before === before)) out.push({ parent, before, label });
+    };
+    if (anchor) add(anchor.parentElement, anchor, "before the given anchor");
+    const main = mainContent();
+    const h1 = pageH1();
+    const p = firstSubstantialParagraph(main ?? document.body);
+    if (p && p.parentElement) {
+      const c = p.parentElement;
+      const titleFirst = !!h1 && c.contains(h1) && !!(h1.compareDocumentPosition(p) & Node.DOCUMENT_POSITION_FOLLOWING);
+      add(c, titleFirst ? p : firstContentChild(c, h1), "start of the article body");
+      add(c, p, "before the first paragraph");
+      let anc = c.parentElement;
+      for (let n = 0; anc && n < 2 && anc !== document.body && !(h1 && anc.contains(h1)); n++, anc = anc.parentElement) {
+        add(anc, firstContentChild(anc, h1), `start of ${shortDesc(anc)}`);
+        if (anc === main) break;
+      }
+    }
+    if (h1) {
+      // below the title row: climb out of flex rows (title + language button), then insert after that row
+      let row: Element = h1;
+      while (row.parentElement && row.parentElement !== document.body && rowLayout(row.parentElement) === "a flex row") row = row.parentElement;
+      add(row.parentElement, row.nextElementSibling, "below the page title");
+    }
+    if (main) add(main, firstContentChild(main, h1), "start of the main content");
+    return out.slice(0, 7);
+  }
+  function important(el: HTMLElement, decls: Record<string, string>) {
+    for (const [k, v] of Object.entries(decls)) el.style.setProperty(k, v, "important");
+  }
+  function buildSummary(stepId: string, heading: string, items: { kind: string; text: string }[], parent: Element): HTMLElement {
+    const dark = lum(effectiveBg(parent)) < 0.2;
+    const c = dark
+      ? { bg: "#1b2433", fg: "#eef2f7", accent: "#8ab4f8", muted: "#c3cad5" }
+      : { bg: "#eef3fb", fg: "#16202e", accent: "#1f4fa8", muted: "#3f4b5b" };
+    const box = document.createElement("aside");
+    box.setAttribute(GEN_ATTR, "summary");
+    box.setAttribute("data-wma-step", stepId);
+    box.setAttribute("role", "note");
+    box.setAttribute("aria-label", `${heading} (generated by the webpage agent)`);
+    important(box, {
+      display: "flow-root", "box-sizing": "border-box", width: "auto", "max-width": "100%", "min-width": "0", height: "auto",
+      float: "none", clear: "none", position: "static", transform: "none", margin: "8px 0 16px 0", padding: "12px 16px",
+      border: "0", "border-left": `4px solid ${c.accent}`, "border-radius": "6px", background: c.bg, color: c.fg,
+      "font-family": 'system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif', "font-size": "15px",
+      "font-weight": "400", "font-style": "normal", "line-height": "1.55", "text-align": "start", "letter-spacing": "normal",
+      "text-transform": "none", "white-space": "normal", "overflow-wrap": "break-word", visibility: "visible", opacity: "1",
+    });
+    const text = { color: c.fg, font: "inherit", "font-size": "15px", "line-height": "1.55", "text-align": "start", background: "transparent", border: "0" };
+    const h = document.createElement("div");
+    h.setAttribute("data-wma-part", "heading");
+    h.textContent = heading;
+    important(h, { ...text, display: "block", color: c.accent, "font-weight": "700", "font-size": "16px", margin: "0 0 6px 0", padding: "0" });
+    box.appendChild(h);
+    let list: HTMLElement | null = null;
+    for (const it of items) {
+      if (it.kind === "li") {
+        if (!list) {
+          list = document.createElement("ul");
+          important(list, { ...text, display: "block", margin: "0 0 8px 0", padding: "0 0 0 1.4em", "list-style": "disc outside" });
+          box.appendChild(list);
+        }
+        const li = document.createElement("li");
+        li.setAttribute("data-wma-part", "item");
+        li.textContent = it.text;
+        important(li, { ...text, display: "list-item", margin: "2px 0", padding: "0", "list-style": "disc outside" });
+        list.appendChild(li);
+      } else {
+        list = null;
+        const p = document.createElement("p");
+        p.setAttribute("data-wma-part", "item");
+        p.textContent = it.text;
+        important(p, { ...text, display: "block", margin: "0 0 8px 0", padding: "0" });
+        box.appendChild(p);
+      }
+    }
+    const note = document.createElement("div");
+    note.setAttribute("data-wma-part", "note");
+    note.textContent = "Generated by the webpage agent from this page's content. Not part of the original page.";
+    important(note, { ...text, display: "block", color: c.muted, "font-size": "12px", "line-height": "1.4", margin: "4px 0 0 0", padding: "0" });
+    box.appendChild(note);
+    return box;
+  }
+
   const COMPUTED_ALLOW = ["display", "visibility", "position", "color", "background-color", "font-size", "font-family", "font-weight", "line-height", "max-width", "margin", "padding", "text-align", "opacity", "z-index"];
 
   // ---------- tools ----------
@@ -1106,6 +1268,59 @@ function install(key: string): boolean {
       return { stepId: step.id, insertedRefs: nodes.filter((n) => n.nodeType === 1).slice(0, 30).map((n) => refFor(n as Element)) };
     },
 
+    add_summary: (a) => {
+      // Text only: items are rendered with textContent; the model never supplies HTML or CSS here.
+      const heading = clean(String(a.heading ?? ""), 60) || "Summary";
+      const items = (Array.isArray(a.items) ? (a.items as { kind?: unknown; text?: unknown }[]) : [])
+        .slice(0, 30)
+        .map((x) => ({ kind: x && x.kind === "li" ? "li" : "p", text: clean(String((x && x.text) ?? ""), 1500) }))
+        .filter((x) => x.text);
+      if (!items.length) throw new ToolError("invalid_args", "summary text is empty");
+      const anchor = a.anchorRef ? resolve(a.anchorRef) : null;
+      if (anchor && isGenerated(anchor)) throw new ToolError("invalid_args", "anchorRef is agent-generated content");
+      const step = newStep(a.txId, "add_summary");
+      const rejected: { placement: string; reason: string }[] = [];
+      let chosen: { place: Placement; box: HTMLElement; before: LayoutMetrics; after: LayoutMetrics } | null = null;
+      for (const place of summaryPlacements(anchor)) {
+        const why = unsuitableParent(place.parent);
+        if (why) {
+          rejected.push({ placement: place.label, reason: why });
+          continue;
+        }
+        const before = layoutMetrics(place.parent, null);
+        const box = buildSummary(step.id, heading, items, place.parent);
+        withMutation(() => place.parent.insertBefore(box, place.before && place.before.parentNode === place.parent ? place.before : null));
+        const after = layoutMetrics(place.parent, box);
+        const problems = layoutProblems(before, after);
+        if (problems.length) {
+          // layout guard: take it out again and try the next placement
+          withMutation(() => box.remove());
+          rejected.push({ placement: place.label, reason: problems.join("; ") });
+          continue;
+        }
+        step.patches.push({ kind: "insert", node: box });
+        chosen = { place, box, before, after };
+        break;
+      }
+      if (!chosen) {
+        const why = rejected.map((r) => `${r.placement}: ${r.reason}`).join(" | ") || "no candidate placement found";
+        throw new ToolError("layout_rejected", `No placement kept the page layout intact, so nothing was added (${why}). Pass anchorRef = an element inside the article body (e.g. its first paragraph).`.slice(0, 480));
+      }
+      commit(step);
+      const summaryRef = `e_${generation}_${++refCounter}`;
+      refs.set(summaryRef, chosen.box);
+      elToRef.set(chosen.box, summaryRef);
+      const b = chosen.place.before;
+      return {
+        stepId: step.id,
+        summaryRef,
+        placement: { label: chosen.place.label, container: shortDesc(chosen.place.parent), before: b ? shortDesc(b) : null },
+        rejected,
+        layoutBefore: chosen.before as unknown as Json,
+        layoutAfter: chosen.after as unknown as Json,
+      };
+    },
+
     remove_elements: (a) => {
       const els = (a.refs as string[]).map(resolve);
       const step = newStep(a.txId, "remove_elements");
@@ -1209,6 +1424,19 @@ function install(key: string): boolean {
             const el = resolve(q.ref);
             const rows = Array.from(el.querySelectorAll("tbody tr")).map((tr) => Array.from(tr.children).map((td) => ({ text: td.textContent || "", href: td.querySelector("a")?.getAttribute("href") ?? null })));
             out.push({ ok: true, visible: isVisible(el), rows });
+          } else if (q.type === "summary") {
+            const el = resolve(q.ref);
+            out.push({
+              ok: true,
+              kind: el.getAttribute(GEN_ATTR),
+              visible: isVisible(el),
+              heading: el.querySelector("[data-wma-part=heading]")?.textContent ?? null,
+              items: Array.from(el.querySelectorAll("[data-wma-part=item]")).map((n) => ({ kind: n.tagName === "LI" ? "li" : "p", text: n.textContent || "" })),
+              note: el.querySelector("[data-wma-part=note]")?.textContent ?? null,
+            });
+          } else if (q.type === "layout") {
+            const el = resolve(q.ref);
+            out.push({ ok: true, metrics: el.parentElement ? (layoutMetrics(el.parentElement, el) as unknown as Json) : null });
           } else if (q.type === "page") {
             const main = mainContent();
             const navs = Array.from(document.querySelectorAll("nav, [role=navigation]"));
