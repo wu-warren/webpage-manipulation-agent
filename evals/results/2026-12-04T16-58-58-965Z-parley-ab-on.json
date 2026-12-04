@@ -1,0 +1,59 @@
+{
+  "generatedAt": "2026-12-04T16:58:58.965Z",
+  "model": "parley:gpt-5.6-luna",
+  "isMock": false,
+  "label": "ab-on",
+  "note": "Real runtime model via configured provider.",
+  "set": "all",
+  "passed": 1,
+  "total": 1,
+  "speed": {
+    "medianLatencyMs": 20283,
+    "totalLatencyMs": 20283,
+    "medianRounds": 8,
+    "medianModelMsPerRound": 2326,
+    "modelShare": 0.9960065079130306,
+    "toolShare": 0.003746980229749051,
+    "totalReasoningTokens": 0,
+    "totalOutputTokens": 231
+  },
+  "results": [
+    {
+      "case": "H01-banners",
+      "task": "cleanup",
+      "fixture": "heldout/news-b.html",
+      "fixtureSha": "2a8f4b599296",
+      "pass": true,
+      "status": "partial",
+      "message": "Stopped: model round limit (8) reached. Changes made so far were kept (use Undo to revert journaled edits).",
+      "crash": null,
+      "failedChecks": [],
+      "toolCalls": 9,
+      "toolErrors": [],
+      "rounds": 8,
+      "latencyMs": 20283,
+      "timing": {
+        "settleMs": 0,
+        "modelMs": 20202,
+        "toolMs": 76,
+        "roundModelMs": [
+          2194,
+          2815,
+          2903,
+          2444,
+          3006,
+          2326,
+          2306,
+          2208
+        ]
+      },
+      "usage": {
+        "inputTokens": 1795,
+        "outputTokens": 231,
+        "reasoningTokens": 0
+      },
+      "rolledBack": false,
+      "stopReason": "model round limit (8) reached"
+    }
+  ]
+}

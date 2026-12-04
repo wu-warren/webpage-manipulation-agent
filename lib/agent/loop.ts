@@ -100,6 +100,9 @@ export async function runAgent(opts: {
   emit: (e: RunEvent) => void;
   signal: AbortSignal;
   state?: RunState;
+  /** Run inspect_page before the first model call and hand the result over as if the model had called it
+   * (saves one model round). Default on; AGENT_PRE_INSPECT=0 turns it off. */
+  preInspect?: boolean;
 }): Promise<RunSummary> {
   const t0 = Date.now();
   const { provider, limits, emit } = opts;
@@ -124,6 +127,25 @@ export async function runAgent(opts: {
   const s0 = Date.now();
   await settlePage(opts.page, signal);
   timing.settleMs = Date.now() - s0;
+
+  const observation = (r: { ok: boolean; data?: unknown; error?: unknown }) => {
+    const content = JSON.stringify({ untrusted_page_data: true, result: r });
+    if (content.length <= limits.maxObservationBytes) return content;
+    return JSON.stringify({ untrusted_page_data: true, result: { ok: r.ok, error: r.error, truncated: true, preview: JSON.stringify(r.data).slice(0, limits.maxObservationBytes - 500) } });
+  };
+
+  if ((opts.preInspect ?? process.env.AGENT_PRE_INSPECT !== "0") && !signal.aborted) {
+    const id = "pre_inspect";
+    const started = Date.now();
+    emit({ type: "tool_started", at: started, name: "inspect_page", args: {}, auto: true });
+    const r = await exec.execute("inspect_page", {});
+    const ms = Date.now() - started;
+    timing.toolMs += ms;
+    toolCalls.push({ name: "inspect_page", ok: r.ok, ms, ...(r.ok ? {} : { error: r.error?.code }) });
+    emit({ type: "tool_result", at: Date.now(), name: "inspect_page", ok: r.ok, ms, summary: summarizeResult("inspect_page", r), mutating: false, auto: true });
+    messages.push({ role: "assistant", content: "", toolCalls: [{ id, name: "inspect_page", args: {} }] });
+    messages.push({ role: "tool", toolCallId: id, name: "inspect_page", content: observation(r) });
+  }
 
   outer: while (!finish) {
     if (rounds >= limits.maxRounds) {
@@ -212,11 +234,7 @@ export async function runAgent(opts: {
           break outer;
         }
       }
-      let content = JSON.stringify({ untrusted_page_data: true, result: r });
-      if (content.length > limits.maxObservationBytes) {
-        content = JSON.stringify({ untrusted_page_data: true, result: { ok: r.ok, error: r.error, truncated: true, preview: JSON.stringify(r.data).slice(0, limits.maxObservationBytes - 500) } });
-      }
-      messages.push({ role: "tool", toolCallId: tc.id, name: tc.name, content });
+      messages.push({ role: "tool", toolCallId: tc.id, name: tc.name, content: observation(r) });
     }
   }
 

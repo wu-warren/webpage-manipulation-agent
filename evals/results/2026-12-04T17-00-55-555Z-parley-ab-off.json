@@ -1,0 +1,56 @@
+{
+  "generatedAt": "2026-12-04T17:00:55.555Z",
+  "model": "parley:gpt-5.6-luna",
+  "isMock": false,
+  "label": "ab-off",
+  "note": "Real runtime model via configured provider.",
+  "set": "all",
+  "passed": 1,
+  "total": 1,
+  "speed": {
+    "medianLatencyMs": 16815,
+    "totalLatencyMs": 16815,
+    "medianRounds": 5,
+    "medianModelMsPerRound": 3465,
+    "modelShare": 0.9957181088314006,
+    "toolShare": 0.003687184061849539,
+    "totalReasoningTokens": 0,
+    "totalOutputTokens": 189
+  },
+  "results": [
+    {
+      "case": "B01-cookie-newsletter",
+      "task": "cleanup",
+      "fixture": "blind/recipe-site.html",
+      "fixtureSha": "96a6b78311ee",
+      "pass": true,
+      "status": "verified",
+      "message": "The cookie notice and newsletter signup box are hidden from the page.",
+      "crash": null,
+      "failedChecks": [],
+      "toolCalls": 4,
+      "toolErrors": [],
+      "rounds": 5,
+      "latencyMs": 16815,
+      "timing": {
+        "settleMs": 0,
+        "modelMs": 16743,
+        "toolMs": 62,
+        "roundModelMs": [
+          2856,
+          3465,
+          2747,
+          4124,
+          3551
+        ]
+      },
+      "usage": {
+        "inputTokens": 998,
+        "outputTokens": 189,
+        "reasoningTokens": 0
+      },
+      "rolledBack": false,
+      "stopReason": "finish"
+    }
+  ]
+}

@@ -329,6 +329,7 @@ Dev helpers: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices p
 | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | production | Sessions, locks, idempotency keys, rate limits |
 | `APPROVED_DOMAINS` | yes | Comma-separated reviewed public domains (subdomains included), or `*` for any public https site. Fixtures are always available. With `*`, every other check still applies: https only, port 443, no IP literals or internal names, DNS must resolve public for every request, WebSockets/popups/downloads blocked. If the browser actually connects to a private IP (DNS rebinding), the session is killed. A small rebinding window remains; see the threat model. |
 | `AGENT_MAX_ROUNDS` / `AGENT_MAX_TOOL_CALLS` / `AGENT_RUN_TIMEOUT_MS` | no | Run budget (defaults 25 / 80 / 240000; hard caps 60 / 200 / 900000) |
+| `AGENT_PRE_INSPECT` | no | `1` (default): the server runs `inspect_page` before the first model call, saving one model round per run (median 11.1 s → 8.3 s per eval task). `0` turns it off. |
 | `SESSION_TTL_SECONDS` | no | Session lifetime (default 600) |
 | `BRAVE_SEARCH_API_KEY` | no | Brave Search API key for address-bar search (results page rendered by the app at `https://search.wma.invalid`, a virtual host served inside the remote browser). On Azure store it as a secret (below). |
 | `SEARCH_URL` | no | Search URL used when there is no Brave key, or to override it (query appended). Default `https://www.google.com/search?q=`. |

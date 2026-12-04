@@ -148,7 +148,7 @@ export const MUTATING: ReadonlySet<ToolName> = new Set([
 export const UNJOURNALED: ReadonlySet<ToolName> = new Set(["run_script", "click", "type_text", "press_key", "navigate", "go_back", "go_forward", "reload"]);
 
 export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
-  inspect_page: "Summarize the live page: title, main content, landmarks, headings, distraction candidates (fixed/sticky/ads/popups), top repeated groups. Start here.",
+  inspect_page: "Summarize the live page: title, main content, landmarks, headings, distraction candidates (fixed/sticky/ads/popups), top repeated groups. Already run once at the start of each request; call again after navigation or re-rendering.",
   find_elements: "Search visible elements by text or attribute/class tokens (e.g. 'newsletter', 'sponsored'). Returns refs with evidence; `landmark` notes if an element is/contains main content, navigation, forms or the h1.",
   inspect_element: "Details for one ref: safe attributes, allowlisted computed style, children, ancestors, contrast.",
   find_repeated_groups: "Find repeated sibling structures (product cards, list rows, course entries). Returns groupRef, itemRefs, field coverage and samples.",

@@ -1,0 +1,55 @@
+{
+  "generatedAt": "2026-12-04T17:00:23.006Z",
+  "model": "parley:gpt-5.6-luna",
+  "isMock": false,
+  "label": "ab-on",
+  "note": "Real runtime model via configured provider.",
+  "set": "all",
+  "passed": 0,
+  "total": 1,
+  "speed": {
+    "medianLatencyMs": 9585,
+    "totalLatencyMs": 9585,
+    "medianRounds": 1,
+    "medianModelMsPerRound": 9572,
+    "modelShare": 0.9986437141366719,
+    "toolShare": 0.0012519561815336462,
+    "totalReasoningTokens": 0,
+    "totalOutputTokens": 0
+  },
+  "results": [
+    {
+      "case": "B01-cookie-newsletter",
+      "task": "cleanup",
+      "fixture": "blind/recipe-site.html",
+      "fixtureSha": "96a6b78311ee",
+      "pass": false,
+      "status": "failed",
+      "message": "Stopped: model error: Parley request failed (network). No changes were made.",
+      "crash": null,
+      "failedChecks": [
+        "cookie notice hidden",
+        "newsletter box hidden"
+      ],
+      "toolCalls": 1,
+      "toolErrors": [],
+      "rounds": 1,
+      "latencyMs": 9585,
+      "timing": {
+        "settleMs": 1,
+        "modelMs": 9572,
+        "toolMs": 12,
+        "roundModelMs": [
+          9572
+        ]
+      },
+      "usage": {
+        "inputTokens": 0,
+        "outputTokens": 0,
+        "reasoningTokens": 0
+      },
+      "rolledBack": false,
+      "stopReason": "model error: Parley request failed (network)"
+    }
+  ]
+}

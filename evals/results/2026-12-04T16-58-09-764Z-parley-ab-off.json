@@ -1,0 +1,56 @@
+{
+  "generatedAt": "2026-12-04T16:58:09.764Z",
+  "model": "parley:gpt-5.6-luna",
+  "isMock": false,
+  "label": "ab-off",
+  "note": "Real runtime model via configured provider.",
+  "set": "all",
+  "passed": 1,
+  "total": 1,
+  "speed": {
+    "medianLatencyMs": 12580,
+    "totalLatencyMs": 12580,
+    "medianRounds": 5,
+    "medianModelMsPerRound": 2597,
+    "modelShare": 0.9950715421303656,
+    "toolShare": 0.004292527821939587,
+    "totalReasoningTokens": 0,
+    "totalOutputTokens": 198
+  },
+  "results": [
+    {
+      "case": "H01-banners",
+      "task": "cleanup",
+      "fixture": "heldout/news-b.html",
+      "fixtureSha": "2a8f4b599296",
+      "pass": true,
+      "status": "verified",
+      "message": "Hidden the subscription banner and promo box. The navigation and story remain visible.",
+      "crash": null,
+      "failedChecks": [],
+      "toolCalls": 4,
+      "toolErrors": [],
+      "rounds": 5,
+      "latencyMs": 12580,
+      "timing": {
+        "settleMs": 0,
+        "modelMs": 12518,
+        "toolMs": 54,
+        "roundModelMs": [
+          1892,
+          2768,
+          2597,
+          2303,
+          2958
+        ]
+      },
+      "usage": {
+        "inputTokens": 1187,
+        "outputTokens": 198,
+        "reasoningTokens": 0
+      },
+      "rolledBack": false,
+      "stopReason": "finish"
+    }
+  ]
+}
