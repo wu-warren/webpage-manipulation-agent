@@ -33,6 +33,20 @@ interface Group {
   links: string[];
 }
 
+/** Text nodes gathered by collect_text_segments for one translate_page call (only the latest is kept). */
+interface TextCollection {
+  id: string;
+  root: Element;
+  nodes: Text[];
+  /** nodeValue at collection time (apply skips nodes the page changed since) */
+  values: string[];
+  /** whitespace-normalized text split into <= maxChars parts at sentence/space boundaries */
+  parts: string[][];
+  lead: string[];
+  trail: string[];
+  anchors: { el: Element; href: string | null }[];
+}
+
 class ToolError extends Error {
   code: string;
   constructor(code: string, message: string) {
@@ -71,6 +85,10 @@ function install(key: string): boolean {
   const steps: Step[] = [];
   const ownDetached = new WeakSet<Node>();
   let targetCounter = 0;
+  let collectionCounter = 0;
+  let latestCollection: TextCollection | null = null;
+  /** text nodes written by apply_text_segments and still holding that text: a repeat call skips them */
+  const translatedNodes = new WeakMap<Text, { value: string; to: string }>();
   let externalMutations = 0;
   const observer = new MutationObserver((records) => {
     externalMutations += records.length;
@@ -703,6 +721,56 @@ function install(key: string): boolean {
   }
   const COMPUTED_ALLOW = ["display", "visibility", "position", "color", "background-color", "font-size", "font-family", "font-weight", "line-height", "max-width", "margin", "padding", "text-align", "opacity", "z-index"];
 
+  // ---------- translation (text segments) ----------
+  // Subtrees never sent for translation: code, form fields, non-HTML content, and embedded documents.
+  const NO_TRANSLATE_TAGS = new Set([
+    "script", "style", "noscript", "template", "textarea", "input", "select", "option", "optgroup", "datalist",
+    "code", "pre", "kbd", "samp", "var", "svg", "math", "iframe", "frame", "object", "embed", "canvas", "audio", "video",
+  ]);
+  const HAS_LETTER = /\p{L}/u;
+  function clampInt(v: unknown, lo: number, hi: number, def: number): number {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(lo, Math.min(hi, Math.floor(n))) : def;
+  }
+  function excludedFromTranslation(el: Element): boolean {
+    return (
+      NO_TRANSLATE_TAGS.has(el.localName) ||
+      (el.getAttribute("translate") || "").trim().toLowerCase() === "no" ||
+      el.classList.contains("notranslate") ||
+      (el as HTMLElement).isContentEditable === true
+    );
+  }
+  /** display:none / content-visibility:hidden (on el or an ancestor). display:contents has no box but its children render. */
+  function noBox(el: Element): boolean {
+    const he = el as HTMLElement;
+    if (typeof he.checkVisibility !== "function" || he.checkVisibility()) return false;
+    return getComputedStyle(el).display !== "contents";
+  }
+  /** Split normalized text into parts of at most `cap` chars, preferring sentence ends, then spaces. */
+  function splitParts(s: string, cap: number): string[] {
+    const out: string[] = [];
+    let rest = s;
+    while (rest.length > cap) {
+      const win = rest.slice(0, cap + 1);
+      let cut = -1;
+      const re = /[.!?;:]\s/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(win))) if (m.index + 1 <= cap) cut = m.index + 1;
+      if (cut < cap / 3) cut = win.lastIndexOf(" ");
+      if (cut <= 0) cut = cap;
+      out.push(rest.slice(0, cut).trim());
+      rest = rest.slice(cut).trim();
+    }
+    if (rest) out.push(rest);
+    return out;
+  }
+  function anchorsIn(root: Element): { el: Element; href: string | null }[] {
+    return Array.from(root.querySelectorAll("a[href]"))
+      .filter((a) => !isGenerated(a))
+      .slice(0, 5000)
+      .map((el) => ({ el, href: el.getAttribute("href") }));
+  }
+
   // ---------- tools ----------
   const tools: Record<string, (a: Record<string, any>) => Json> = {
     ping: () => ({ generation, url: location.origin + location.pathname, externalMutations }),
@@ -1157,6 +1225,164 @@ function install(key: string): boolean {
       return { text: part, offset, total: text.length, nextOffset: offset + part.length < text.length ? offset + part.length : null };
     },
 
+    collect_text_segments: (a) => {
+      // Visible text nodes (main frame) in scope, for translate_page. Read-only: remembers the nodes in the
+      // closure so apply_text_segments can write by segment id; the page never sees ids or node handles.
+      const root = a.ref ? resolve(a.ref) : document.body;
+      if (root.closest(`[${GEN_ATTR}]`)) throw new ToolError("invalid_args", "That element is agent-generated content");
+      // A page-wide opt-out on <html>/<body> targets automatic browser translation, not an explicit user request;
+      // markers on elements inside the page (brand names, code samples) are always respected.
+      const marker = root.closest('[translate="no" i], .notranslate');
+      if ((marker && marker !== document.body && marker !== document.documentElement) || NO_TRANSLATE_TAGS.has(root.localName) || (root as HTMLElement).isContentEditable)
+        throw new ToolError("excluded", "That element is marked as not translatable (translate=no, notranslate, code or a form field)");
+      const maxSegments = clampInt(a.maxSegments, 1, 2000, 800);
+      const maxChars = clampInt(a.maxChars, 50, 2000, 1000);
+      const maxTotal = clampInt(a.maxTotalChars, 500, 300000, 60000);
+      const maxNodeChars = maxChars * 8;
+      const to = String(a.to ?? "").slice(0, 40);
+      const skipped = { excludedSubtrees: 0, hiddenSubtrees: 0, hiddenText: 0, generatedSubtrees: 0, noLetters: 0, tooLongNodes: 0, alreadyTranslated: 0 };
+      let iframes = 0, shadowRoots = 0;
+      const col: TextCollection = { id: `tc_${generation}_${++collectionCounter}`, root, nodes: [], values: [], parts: [], lead: [], trail: [], anchors: anchorsIn(root) };
+      const segments: Json[] = [];
+      let segCount = 0, total = 0, notCollected = 0, walkTruncated = false, visited = 0;
+      const visibility = new Map<Element, boolean>();
+      const textHidden = (p: Element) => {
+        let h = visibility.get(p);
+        if (h === undefined) visibility.set(p, (h = getComputedStyle(p).visibility !== "visible"));
+        return h;
+      };
+      const tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+        acceptNode(n: Node) {
+          if (n.nodeType === 3) return NodeFilter.FILTER_ACCEPT;
+          const el = n as Element;
+          if (el.shadowRoot) shadowRoots++;
+          if (el.localName === "iframe" || el.localName === "frame") iframes++;
+          let why: keyof typeof skipped | null = null;
+          if (el.hasAttribute(GEN_ATTR)) why = "generatedSubtrees";
+          else if (excludedFromTranslation(el)) why = "excludedSubtrees";
+          else if (noBox(el)) why = "hiddenSubtrees";
+          if (!why) return NodeFilter.FILTER_SKIP;
+          skipped[why]++;
+          return NodeFilter.FILTER_REJECT;
+        },
+      });
+      let n: Node | null;
+      while ((n = tw.nextNode())) {
+        if (++visited > 100000) {
+          walkTruncated = true;
+          break;
+        }
+        const t = n as Text;
+        const raw = t.nodeValue || "";
+        if (!HAS_LETTER.test(raw)) {
+          if (raw.trim()) skipped.noLetters++;
+          continue;
+        }
+        const p = t.parentElement;
+        if (p && textHidden(p)) {
+          skipped.hiddenText++;
+          continue;
+        }
+        const done = translatedNodes.get(t);
+        if (done && done.to === to && done.value === raw) {
+          skipped.alreadyTranslated++;
+          continue;
+        }
+        const lead = raw.match(/^\s*/)![0];
+        const trail = raw.slice(lead.length).match(/\s*$/)![0];
+        const core = raw.slice(lead.length, raw.length - trail.length).replace(/[ \t\n\r\f]+/g, " ");
+        if (core.length > maxNodeChars) {
+          skipped.tooLongNodes++;
+          continue;
+        }
+        const parts = splitParts(core, maxChars);
+        const letterParts = parts.filter((x) => HAS_LETTER.test(x));
+        const need = letterParts.reduce((s, x) => s + x.length, 0);
+        if (segCount + letterParts.length > maxSegments || total + need > maxTotal) {
+          notCollected++;
+          continue;
+        }
+        const idx = col.nodes.length;
+        col.nodes.push(t);
+        col.values.push(raw);
+        col.parts.push(parts);
+        col.lead.push(lead);
+        col.trail.push(trail);
+        parts.forEach((x, i) => {
+          // letterless parts of a split node stay as they are; they are listed so the server knows the whole node
+          if (HAS_LETTER.test(x)) segments.push({ id: `${idx}.${i}`, text: x });
+          else segments.push({ id: `${idx}.${i}`, text: x, fixed: true });
+        });
+        segCount += letterParts.length;
+        total += need;
+      }
+      latestCollection = col;
+      return {
+        collectionId: col.id,
+        scope: root === document.body ? "page" : shortDesc(root),
+        segments,
+        nodes: col.nodes.length,
+        chars: total,
+        skipped,
+        truncated: { textNodesNotCollected: notCollected, walkTruncated, limits: { maxSegments, maxChars, maxTotalChars: maxTotal } },
+        unsupported: { iframes, shadowRoots },
+        links: col.anchors.length,
+      } as Json;
+    },
+
+    apply_text_segments: (a) => {
+      const cid = String(a.collectionId ?? "");
+      if (!/^tc_[a-z0-9]+_\d+$/.test(cid)) throw new ToolError("invalid_args", "Malformed collectionId");
+      if (cid.split("_")[1] !== generation) throw new ToolError("stale_collection", "Collection belongs to an older document; collect again");
+      const col = latestCollection;
+      if (!col || col.id !== cid) throw new ToolError("stale_collection", "Collection is no longer current; collect again");
+      if (!col.root.isConnected) throw new ToolError("stale_collection", "Translated scope is no longer in the document");
+      const byNode = new Map<number, Map<number, string>>();
+      for (const it of ((a.items as { id: string; text: string }[]) || []).slice(0, 5000)) {
+        const m = /^(\d{1,6})\.(\d{1,3})$/.exec(String(it?.id ?? ""));
+        const idx = m ? Number(m[1]) : -1;
+        const part = m ? Number(m[2]) : -1;
+        if (!m || idx >= col.nodes.length || part >= col.parts[idx]!.length) throw new ToolError("invalid_args", `Unknown segment id ${String(it?.id).slice(0, 20)} for this collection`);
+        if (typeof it.text !== "string" || it.text.length > 20000) throw new ToolError("invalid_args", "Segment text must be a string of at most 20000 chars");
+        if (!byNode.has(idx)) byNode.set(idx, new Map());
+        byNode.get(idx)!.set(part, it.text);
+      }
+      const lang = typeof a.lang === "string" && /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8}){0,2}$/.test(a.lang) ? a.lang : null;
+      const langEl = col.root === document.body ? document.documentElement : col.root;
+      const step = newStep(a.txId, "translate_page");
+      const written: number[] = [];
+      const changedOnPage: number[] = [];
+      withMutation(() => {
+        for (const [idx, tr] of byNode) {
+          const node = col.nodes[idx]!;
+          if (!node.isConnected || node.nodeValue !== col.values[idx]) {
+            changedOnPage.push(idx);
+            continue;
+          }
+          const text = col.parts[idx]!.map((p, i) => tr.get(i) ?? p).join(" ");
+          setText(step, node, col.lead[idx] + text + col.trail[idx]);
+          translatedNodes.set(node, { value: node.nodeValue || "", to: String(a.to ?? "").slice(0, 40) });
+          written.push(idx);
+        }
+        if (lang && written.length && langEl.getAttribute("lang") !== lang) setAttr(step, langEl, "lang", lang);
+      });
+      // Nodes whose every lettered part came back unchanged (names, brands) count as done for a repeat call.
+      const same = new Map<number, Set<number>>();
+      for (const id of ((a.same as string[]) || []).slice(0, 5000)) {
+        const m = /^(\d{1,6})\.(\d{1,3})$/.exec(String(id));
+        if (!m || Number(m[1]) >= col.nodes.length) continue;
+        if (!same.has(Number(m[1]))) same.set(Number(m[1]), new Set());
+        same.get(Number(m[1]))!.add(Number(m[2]));
+      }
+      for (const [idx, parts] of same) {
+        const node = col.nodes[idx]!;
+        const lettered = col.parts[idx]!.map((p, i) => (HAS_LETTER.test(p) ? i : -1)).filter((i) => i >= 0);
+        if (!byNode.has(idx) && node.nodeValue === col.values[idx] && lettered.every((i) => parts.has(i))) translatedNodes.set(node, { value: col.values[idx]!, to: String(a.to ?? "").slice(0, 40) });
+      }
+      commit(step);
+      return { stepId: step.id, written, changedOnPage, lang: lang && written.length ? lang : null, langOn: langEl.localName };
+    },
+
     tag_target: (a) => {
       const el = resolve(a.ref);
       const token = `t${generation}${++targetCounter}`;
@@ -1205,6 +1431,18 @@ function install(key: string): boolean {
           } else if (q.type === "text") {
             const el = q.ref ? resolve(q.ref) : document.body;
             out.push({ ok: true, text: clean(sourceText(el), 20000) });
+          } else if (q.type === "segments") {
+            // current values of a translate_page collection's text nodes and link targets, for verification
+            const col = latestCollection;
+            if (!col || col.id !== q.collectionId) throw new ToolError("stale_collection", "Collection is no longer current");
+            const langEl = col.root === document.body ? document.documentElement : col.root;
+            const live = col.anchors.filter((x) => x.el.isConnected);
+            out.push({
+              ok: true,
+              values: col.nodes.map((t) => (t.isConnected ? t.nodeValue ?? "" : null)),
+              lang: langEl.getAttribute("lang"),
+              links: { checked: live.length, changed: live.filter((x) => x.el.getAttribute("href") !== x.href).length },
+            });
           } else if (q.type === "table") {
             const el = resolve(q.ref);
             const rows = Array.from(el.querySelectorAll("tbody tr")).map((tr) => Array.from(tr.children).map((td) => ({ text: td.textContent || "", href: td.querySelector("a")?.getAttribute("href") ?? null })));
