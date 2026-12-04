@@ -3,7 +3,7 @@
 //   PARLEY_API_STYLE=openai     -> POST {PARLEY_BASE_URL}/chat/completions (Bearer auth, function tools)
 //   PARLEY_API_STYLE=anthropic  -> POST {PARLEY_BASE_URL}/v1/messages (x-api-key, tool_use blocks)
 // Set it to whatever the Parley documentation specifies. Missing configuration fails closed.
-import { ProviderError, type Completion, type Message, type ModelProvider, type ToolSpec, type ToolCall } from "../provider";
+import { ProviderError, type Completion, type CompletionRequest, type Message, type ModelProvider, type ToolSpec, type ToolCall } from "../provider";
 
 export interface ParleyConfig { apiKey: string; baseUrl: string; model: string; style: "openai" | "anthropic"; timeoutMs: number; toolMode: "native" | "json" }
 
@@ -43,8 +43,8 @@ export class ParleyProvider implements ModelProvider {
     this.id = `parley:${cfg.model}`;
   }
 
-  async complete(req: { system: string; messages: Message[]; tools: ToolSpec[]; signal: AbortSignal }): Promise<Completion> {
-    if (this.cfg.toolMode === "json") return this.completeJson(req);
+  async complete(req: CompletionRequest): Promise<Completion> {
+    if (this.cfg.toolMode === "json" && req.tools.length) return this.completeJson(req);
     return this.send(req);
   }
 
@@ -53,7 +53,7 @@ export class ParleyProvider implements ModelProvider {
    * system prompt; the model must answer with exactly one JSON object {"tool": "...", "args": {...}}.
    * Parsing is strict (allowlisted names; args validated later by zod in the executor).
    */
-  private async completeJson(req: { system: string; messages: Message[]; tools: ToolSpec[]; signal: AbortSignal }): Promise<Completion> {
+  private async completeJson(req: CompletionRequest): Promise<Completion> {
     const catalog = req.tools.map((t) => `- ${t.name}: ${t.description}\n  args JSON schema: ${JSON.stringify(t.parameters)}`).join("\n");
     const system = `${req.system}\n\nTOOL PROTOCOL: You cannot call tools natively. Reply with EXACTLY ONE JSON object and nothing else: {"tool": "<name>", "args": {...}}. One tool per reply. Tool results arrive in the next user message as TOOL_RESULT. Available tools:\n${catalog}`;
     const messages: Message[] = req.messages.map((m) => {
@@ -72,7 +72,7 @@ export class ParleyProvider implements ModelProvider {
     return { ...c, toolCalls: parseJsonAction(c.text, new Set(req.tools.map((t) => t.name))) };
   }
 
-  private async send(req: { system: string; messages: Message[]; tools: ToolSpec[]; signal: AbortSignal }, retried = false): Promise<Completion> {
+  private async send(req: CompletionRequest, retried = false): Promise<Completion> {
     const timeout = AbortSignal.timeout(this.cfg.timeoutMs);
     const signal = AbortSignal.any([req.signal, timeout]);
     const { url, headers, body } = this.cfg.style === "openai" ? this.openaiRequest(req) : this.anthropicRequest(req);
@@ -81,7 +81,7 @@ export class ParleyProvider implements ModelProvider {
       // (which also covers hidden reasoning tokens, so the budget is larger).
       delete (body as any).temperature;
       delete (body as any).max_tokens;
-      (body as any).max_completion_tokens = 8000;
+      (body as any).max_completion_tokens = Math.max(8000, req.maxTokens ?? 0);
     }
     let res: Response;
     try {
@@ -116,7 +116,7 @@ export class ParleyProvider implements ModelProvider {
     return this.cfg.style === "openai" ? this.openaiParse(json) : this.anthropicParse(json);
   }
 
-  private openaiRequest(req: { system: string; messages: Message[]; tools: ToolSpec[] }) {
+  private openaiRequest(req: CompletionRequest) {
     const messages: any[] = [{ role: "system", content: req.system }];
     for (const m of req.messages) {
       if (m.role === "user") messages.push({ role: "user", content: m.content });
@@ -131,7 +131,7 @@ export class ParleyProvider implements ModelProvider {
     return {
       url: `${this.cfg.baseUrl}/chat/completions`,
       headers: { Authorization: `Bearer ${this.cfg.apiKey}`, "Content-Type": "application/json" },
-      body: { model: this.cfg.model, messages, ...(req.tools.length ? { tools: req.tools.map((t) => ({ type: "function", function: t })), tool_choice: "auto" } : {}), temperature: 0, max_tokens: 1500 },
+      body: { model: this.cfg.model, messages, ...(req.tools.length ? { tools: req.tools.map((t) => ({ type: "function", function: t })), tool_choice: "auto" } : {}), temperature: 0, max_tokens: req.maxTokens ?? 1500 },
     };
   }
   private openaiParse(j: any): Completion {
@@ -144,7 +144,7 @@ export class ParleyProvider implements ModelProvider {
     return { text: typeof msg.content === "string" ? msg.content : "", toolCalls, usage: { inputTokens: j?.usage?.prompt_tokens, outputTokens: j?.usage?.completion_tokens }, model: String(j?.model ?? this.cfg.model) };
   }
 
-  private anthropicRequest(req: { system: string; messages: Message[]; tools: ToolSpec[] }) {
+  private anthropicRequest(req: CompletionRequest) {
     const messages: any[] = [];
     for (const m of req.messages) {
       if (m.role === "user") messages.push({ role: "user", content: m.content });
@@ -163,7 +163,7 @@ export class ParleyProvider implements ModelProvider {
     return {
       url: `${this.cfg.baseUrl}/v1/messages`,
       headers: { "x-api-key": this.cfg.apiKey, "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
-      body: { model: this.cfg.model, system: req.system, messages, ...(req.tools.length ? { tools: req.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })) } : {}), max_tokens: 1500, temperature: 0 },
+      body: { model: this.cfg.model, system: req.system, messages, ...(req.tools.length ? { tools: req.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })) } : {}), max_tokens: req.maxTokens ?? 1500, temperature: 0 },
     };
   }
   private anthropicParse(j: any): Completion {
