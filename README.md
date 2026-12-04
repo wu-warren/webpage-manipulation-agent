@@ -297,6 +297,7 @@ Click a demo page card (or paste an address and press **Open**), then **Run**.
 | `npm run eval -- --mock --set heldout` | Held-out eval with the MOCK planner (pipeline evidence only) |
 | `npm run eval -- --set all` | Held-out + blind eval with the configured Parley model (real end-to-end evidence) |
 | `npm run eval -- --case H03-rank-oz` | Run a single case |
+| `npx tsx evals/bench-load.ts --repeat 2 --label x` | Page-open timing on 8 real sites (needs network); eval output also reports model vs tool time |
 
 Live Parley check (after filling `.env`): `npx tsx scripts/parley-smoke.ts`. It tests auth, a completion, a tool call and tool-result continuation. Add `--probe` to also try the other wire format and tool mode.
 
@@ -321,6 +322,7 @@ Dev helpers: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices p
 | `PARLEY_API_STYLE` | for real runs | `openai` (POST `{base}/chat/completions`, Bearer auth, function tools) or `anthropic` (POST `{base}/v1/messages`, `x-api-key`, `tool_use`). **Set whatever the Parley docs specify. Nothing is assumed.** |
 | `PARLEY_TOOL_MODE` | no | `native` (default) or `json`. `json` is a strict JSON-action fallback for endpoints without tool calling: one `{"tool","args"}` object per reply, allowlisted names, zod-validated arguments. |
 | `PARLEY_TIMEOUT_MS` | no | Per-request timeout (default 45000) |
+| `PARLEY_REASONING_EFFORT` | no | `reasoning_effort` sent to OpenAI-style reasoning models (`none`…`high`). Unset by default; on gpt-5.6-luna via Parley it made no measured difference (2026-12-04). Dropped automatically if the endpoint rejects it. |
 | `WMA_MOCK_MODEL` | no | `1` = offline MOCK planner (local mode only). **Unset it for real runs/evals.** |
 | `BROWSERBASE_API_KEY`, `BROWSERBASE_PROJECT_ID` | production | Remote isolated Chromium. If set in local mode, the Browserbase adapter is used. |
 | `BROWSERBASE_RISK_POLICY_ID` | no | Browserbase Navigation Policy ID (provider-side redirect/popup/frame enforcement; enabled via Browserbase support) |

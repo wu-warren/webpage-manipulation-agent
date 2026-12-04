@@ -63,6 +63,7 @@ export class LocalAdapter implements BrowserAdapter {
   }
 
   async open(url: string): Promise<OpenResult> {
+    const t0 = Date.now();
     await this.sweep();
     if (state.entries.size >= this.maxSessions) throw new CapacityError("All browser slots are in use. Try again in a few minutes.");
     const b = await browser();
@@ -78,16 +79,20 @@ export class LocalAdapter implements BrowserAdapter {
     await installGuard(context, { allowFixtures: true }, stats);
     const page = await context.newPage();
     page.on("dialog", (d) => d.dismiss().catch(() => {}));
+    const contextMs = Date.now() - t0;
+    let domMs = 0;
     try {
       await page.goto(url, { waitUntil: "domcontentloaded", timeout: 20_000 });
-      { await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {}); await page.waitForLoadState("networkidle", { timeout: 2_500 }).catch(() => {}); }
+      domMs = Date.now() - t0;
+      // Return at DOM ready; the live view shows the rest loading and runAgent settles the page first (lib/browser/settle.ts).
     } catch (e) {
       await context.close();
       throw new Error(`Page failed to load: ${(e as Error).message.split("\n")[0]}`);
     }
     const handle = randomUUID();
     state.entries.set(handle, { context, page, stats, busy: Promise.resolve(), lastUsed: Date.now() });
-    return { handle, finalUrl: page.url(), title: await page.title() };
+    const title = await page.title();
+    return { handle, finalUrl: page.url(), title, timing: { contextMs, domMs, totalMs: Date.now() - t0 } };
   }
 
   async withPage<T>(handle: string, fn: (page: Page) => Promise<T>): Promise<T> {

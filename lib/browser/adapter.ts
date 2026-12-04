@@ -1,6 +1,8 @@
 import type { Page } from "playwright-core";
 
-export interface OpenResult { handle: string; finalUrl: string; title: string }
+/** Milliseconds from the start of open(): context ready, DOM ready, returned to caller. */
+export interface OpenTiming { contextMs: number; domMs: number; totalMs: number }
+export interface OpenResult { handle: string; finalUrl: string; title: string; timing?: OpenTiming }
 
 /** Callbacks for a live view of the session's page. */
 export interface LiveListener {

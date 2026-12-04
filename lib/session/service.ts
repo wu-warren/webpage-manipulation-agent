@@ -485,7 +485,7 @@ export async function navigateSession(id: string, ownerId: string, nav: NavActio
         } catch (e) {
           throw new HttpError(502, "navigation_failed", (e as Error).message.split("\n")[0]!.slice(0, 200));
         }
-        { await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {}); await page.waitForLoadState("networkidle", { timeout: 2_500 }).catch(() => {}); }
+        // Return at DOM ready; runAgent settles the page before inspecting it (lib/browser/settle.ts).
         return { url: page.url(), title: await page.title().catch(() => "") };
       });
       for (const t of s.transactions) t.undone = true; // the old document and its edits are gone

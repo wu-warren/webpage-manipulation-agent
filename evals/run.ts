@@ -74,22 +74,41 @@ async function main() {
       pass, status: summary?.status ?? null, message: summary?.message?.slice(0, 300) ?? null, crash,
       failedChecks: checks.filter((c) => !c.pass).map((c) => `${c.name}${c.detail ? ` [${c.detail.slice(0, 200)}]` : ""}`),
       toolCalls: summary?.toolCalls?.length ?? null, toolErrors: summary?.toolCalls?.filter((t: any) => !t.ok).map((t: any) => `${t.name}:${t.error}`) ?? [],
-      rounds: summary?.rounds ?? null, latencyMs: summary?.durationMs ?? null, usage: summary?.usage ?? null, rolledBack: summary?.rolledBack ?? null, stopReason: summary?.stopReason ?? null,
+      rounds: summary?.rounds ?? null, latencyMs: summary?.durationMs ?? null, timing: summary?.timing ?? null, usage: summary?.usage ?? null, rolledBack: summary?.rolledBack ?? null, stopReason: summary?.stopReason ?? null,
     };
     results.push(row);
-    console.log(`${pass ? "PASS" : "FAIL"} ${k.id} status=${row.status} tools=${row.toolCalls} ${row.latencyMs}ms ${row.failedChecks.join(" | ")}${crash ? " CRASH " + crash : ""}`);
+    const tm = row.timing;
+    console.log(`${pass ? "PASS" : "FAIL"} ${k.id} status=${row.status} rounds=${row.rounds} tools=${row.toolCalls} ${row.latencyMs}ms${tm ? ` (model ${tm.modelMs} / tools ${tm.toolMs} / settle ${tm.settleMs})` : ""} ${row.failedChecks.join(" | ")}${crash ? " CRASH " + crash : ""}`);
   }
   const passed = results.filter((r) => r.pass).length;
+  const med = (xs: number[]) => {
+    const v = xs.filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
+    return v.length ? v[Math.floor((v.length - 1) / 2)]! : null;
+  };
+  const sum = (xs: number[]) => xs.reduce((a, x) => a + (Number.isFinite(x) ? x : 0), 0);
+  const timed = results.filter((r) => r.timing);
+  const speed = {
+    medianLatencyMs: med(results.map((r) => r.latencyMs)),
+    totalLatencyMs: sum(results.map((r) => r.latencyMs)),
+    medianRounds: med(results.map((r) => r.rounds)),
+    medianModelMsPerRound: med(timed.flatMap((r) => r.timing.roundModelMs)),
+    modelShare: sum(timed.map((r) => r.timing.modelMs)) / Math.max(1, sum(timed.map((r) => r.latencyMs))),
+    toolShare: sum(timed.map((r) => r.timing.toolMs)) / Math.max(1, sum(timed.map((r) => r.latencyMs))),
+    totalReasoningTokens: sum(results.map((r) => r.usage?.reasoningTokens)),
+    totalOutputTokens: sum(results.map((r) => r.usage?.outputTokens)),
+  };
   const out = {
     generatedAt: new Date().toISOString(), model: provider.id, isMock: provider.isMock, label,
     note: provider.isMock ? "MOCK scripted planner: pipeline/tool evidence only, NOT end-to-end model evidence." : "Real runtime model via configured provider.",
-    set, passed, total: results.length, results,
+    reasoningEffort: process.env.PARLEY_REASONING_EFFORT || "provider default",
+    set, passed, total: results.length, speed, results,
   };
   const dir = path.resolve(__dirname, "results");
   mkdirSync(dir, { recursive: true });
   const name = `${out.generatedAt.replace(/[:.]/g, "-")}-${provider.isMock ? "mock" : "parley"}${label ? "-" + label : ""}.json`;
   writeFileSync(path.join(dir, name), JSON.stringify(out, null, 2));
-  console.log(`\n${passed}/${results.length} passed (${provider.id}${provider.isMock ? ", MOCK" : ""}) -> evals/results/${name}`);
+  console.log(`\nspeed: median ${speed.medianLatencyMs} ms/task, median ${speed.medianRounds} rounds, median ${speed.medianModelMsPerRound} ms per model call; model ${(speed.modelShare * 100).toFixed(0)}% / tools ${(speed.toolShare * 100).toFixed(0)}% of run time; ${speed.totalReasoningTokens} reasoning of ${speed.totalOutputTokens} output tokens`);
+  console.log(`${passed}/${results.length} passed (${provider.id}${provider.isMock ? ", MOCK" : ""}) -> evals/results/${name}`);
   process.exit(0);
 }
 main();

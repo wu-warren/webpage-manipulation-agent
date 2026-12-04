@@ -5,7 +5,7 @@ export type Message =
   | { role: "user"; content: string }
   | { role: "assistant"; content: string; toolCalls: ToolCall[] }
   | { role: "tool"; toolCallId: string; name: string; content: string };
-export interface Completion { text: string; toolCalls: ToolCall[]; usage?: { inputTokens?: number; outputTokens?: number }; model: string }
+export interface Completion { text: string; toolCalls: ToolCall[]; usage?: { inputTokens?: number; outputTokens?: number; reasoningTokens?: number }; model: string }
 export interface ModelProvider {
   readonly id: string; // e.g. "parley:<model>" or "mock-scripted"
   readonly isMock: boolean;

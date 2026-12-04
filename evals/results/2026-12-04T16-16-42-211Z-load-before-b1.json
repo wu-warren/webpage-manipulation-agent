@@ -1,0 +1,110 @@
+{
+  "generatedAt": "2026-12-04T16:16:42.211Z",
+  "label": "before-b1",
+  "summary": {
+    "n": 16,
+    "errors": 0,
+    "medianOpenMs": 1630,
+    "medianDomMs": 372,
+    "medianLoadedMs": 1630,
+    "totalOpenMs": 41508
+  },
+  "rows": [
+    {
+      "url": "https://en.wikipedia.org/wiki/Alan_Turing",
+      "openMs": 883,
+      "domMs": 256,
+      "loadedMs": 884
+    },
+    {
+      "url": "https://www.bbc.com/news",
+      "openMs": 2955,
+      "domMs": 418,
+      "loadedMs": 2955
+    },
+    {
+      "url": "https://www.cnn.com/",
+      "openMs": 3640,
+      "domMs": 649,
+      "loadedMs": 3640
+    },
+    {
+      "url": "https://www.allrecipes.com/",
+      "openMs": 1626,
+      "domMs": 372,
+      "loadedMs": 1626
+    },
+    {
+      "url": "https://github.com/microsoft/playwright",
+      "openMs": 1964,
+      "domMs": 997,
+      "loadedMs": 1964
+    },
+    {
+      "url": "https://www.theverge.com/",
+      "openMs": 7847,
+      "domMs": 340,
+      "loadedMs": 22849
+    },
+    {
+      "url": "https://news.ycombinator.com/",
+      "openMs": 1731,
+      "domMs": 487,
+      "loadedMs": 1731
+    },
+    {
+      "url": "https://www.nytimes.com/",
+      "openMs": 958,
+      "domMs": 212,
+      "loadedMs": 958
+    },
+    {
+      "url": "https://en.wikipedia.org/wiki/Alan_Turing",
+      "openMs": 917,
+      "domMs": 241,
+      "loadedMs": 917
+    },
+    {
+      "url": "https://www.bbc.com/news",
+      "openMs": 2916,
+      "domMs": 391,
+      "loadedMs": 2916
+    },
+    {
+      "url": "https://www.cnn.com/",
+      "openMs": 3463,
+      "domMs": 719,
+      "loadedMs": 3463
+    },
+    {
+      "url": "https://www.allrecipes.com/",
+      "openMs": 1630,
+      "domMs": 356,
+      "loadedMs": 1630
+    },
+    {
+      "url": "https://github.com/microsoft/playwright",
+      "openMs": 1109,
+      "domMs": 389,
+      "loadedMs": 1110
+    },
+    {
+      "url": "https://www.theverge.com/",
+      "openMs": 7872,
+      "domMs": 366,
+      "loadedMs": 22873
+    },
+    {
+      "url": "https://news.ycombinator.com/",
+      "openMs": 1098,
+      "domMs": 594,
+      "loadedMs": 1099
+    },
+    {
+      "url": "https://www.nytimes.com/",
+      "openMs": 899,
+      "domMs": 180,
+      "loadedMs": 899
+    }
+  ]
+}

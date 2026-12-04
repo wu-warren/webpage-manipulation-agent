@@ -5,7 +5,9 @@
 // Set it to whatever the Parley documentation specifies. Missing configuration fails closed.
 import { ProviderError, type Completion, type Message, type ModelProvider, type ToolSpec, type ToolCall } from "../provider";
 
-export interface ParleyConfig { apiKey: string; baseUrl: string; model: string; style: "openai" | "anthropic"; timeoutMs: number; toolMode: "native" | "json" }
+export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high";
+const EFFORTS: readonly ReasoningEffort[] = ["none", "minimal", "low", "medium", "high"];
+export interface ParleyConfig { apiKey: string; baseUrl: string; model: string; style: "openai" | "anthropic"; timeoutMs: number; toolMode: "native" | "json"; reasoningEffort?: ReasoningEffort }
 
 export function parleyConfigFromEnv(env: Record<string, string | undefined> = process.env): ParleyConfig {
   const missing = ["PARLEY_API_KEY", "PARLEY_BASE_URL", "PARLEY_MODEL", "PARLEY_API_STYLE"].filter((n) => !env[n]);
@@ -23,7 +25,10 @@ export function parleyConfigFromEnv(env: Record<string, string | undefined> = pr
   }
   const toolMode = env.PARLEY_TOOL_MODE === "json" ? "json" : "native";
   if (env.PARLEY_TOOL_MODE && env.PARLEY_TOOL_MODE !== "json" && env.PARLEY_TOOL_MODE !== "native") throw new ProviderError("config", "PARLEY_TOOL_MODE must be 'native' or 'json'");
-  return { apiKey: env.PARLEY_API_KEY!, baseUrl: u.href.replace(/\/+$/, ""), model: env.PARLEY_MODEL!, style, timeoutMs: Number(env.PARLEY_TIMEOUT_MS) || 45_000, toolMode };
+  // Optional: OpenAI-style `reasoning_effort` for reasoning models (lower = faster rounds). Unset = provider default.
+  const effort = env.PARLEY_REASONING_EFFORT?.trim();
+  if (effort && !EFFORTS.includes(effort as ReasoningEffort)) throw new ProviderError("config", `PARLEY_REASONING_EFFORT must be one of ${EFFORTS.join(", ")}`);
+  return { apiKey: env.PARLEY_API_KEY!, baseUrl: u.href.replace(/\/+$/, ""), model: env.PARLEY_MODEL!, style, timeoutMs: Number(env.PARLEY_TIMEOUT_MS) || 45_000, toolMode, ...(effort ? { reasoningEffort: effort as ReasoningEffort } : {}) };
 }
 
 function parseArgs(raw: unknown): { args: unknown; error?: string } {
@@ -72,7 +77,7 @@ export class ParleyProvider implements ModelProvider {
     return { ...c, toolCalls: parseJsonAction(c.text, new Set(req.tools.map((t) => t.name))) };
   }
 
-  private async send(req: { system: string; messages: Message[]; tools: ToolSpec[]; signal: AbortSignal }, retried = false): Promise<Completion> {
+  private async send(req: { system: string; messages: Message[]; tools: ToolSpec[]; signal: AbortSignal }, retries = 0): Promise<Completion> {
     const timeout = AbortSignal.timeout(this.cfg.timeoutMs);
     const signal = AbortSignal.any([req.signal, timeout]);
     const { url, headers, body } = this.cfg.style === "openai" ? this.openaiRequest(req) : this.anthropicRequest(req);
@@ -83,6 +88,7 @@ export class ParleyProvider implements ModelProvider {
       delete (body as any).max_tokens;
       (body as any).max_completion_tokens = 8000;
     }
+    if (this.cfg.style === "openai" && this.cfg.reasoningEffort && !NO_EFFORT_MODELS.has(this.cfg.model)) (body as any).reasoning_effort = this.cfg.reasoningEffort;
     let res: Response;
     try {
       res = await this.fetchImpl(url, { method: "POST", headers, body: JSON.stringify(body), signal, cache: "no-store" });
@@ -101,9 +107,16 @@ export class ParleyProvider implements ModelProvider {
       } catch {
         /* no body */
       }
-      if (res.status === 400 && !retried && this.cfg.style === "openai" && /temperature|max_tokens|max_completion_tokens/i.test(detail)) {
-        REASONING_STYLE_MODELS.add(this.cfg.model); // remembered for this process
-        return this.send(req, true);
+      if (res.status === 400 && retries < 2 && this.cfg.style === "openai") {
+        // Each fallback is remembered for this process, so only the first request pays for it.
+        if (/reasoning_effort/i.test(detail) && (body as any).reasoning_effort && !NO_EFFORT_MODELS.has(this.cfg.model)) {
+          NO_EFFORT_MODELS.add(this.cfg.model);
+          return this.send(req, retries + 1);
+        }
+        if (/temperature|max_tokens|max_completion_tokens/i.test(detail) && !REASONING_STYLE_MODELS.has(this.cfg.model)) {
+          REASONING_STYLE_MODELS.add(this.cfg.model);
+          return this.send(req, retries + 1);
+        }
       }
       throw new ProviderError("unavailable", `Parley error (HTTP ${res.status})${detail ? ": " + detail : ""}`);
     }
@@ -141,7 +154,7 @@ export class ParleyProvider implements ModelProvider {
       const p = parseArgs(t?.function?.arguments);
       return { id: String(t?.id ?? `call_${i}`), name: String(t?.function?.name ?? ""), args: p.args, argsError: p.error };
     });
-    return { text: typeof msg.content === "string" ? msg.content : "", toolCalls, usage: { inputTokens: j?.usage?.prompt_tokens, outputTokens: j?.usage?.completion_tokens }, model: String(j?.model ?? this.cfg.model) };
+    return { text: typeof msg.content === "string" ? msg.content : "", toolCalls, usage: { inputTokens: j?.usage?.prompt_tokens, outputTokens: j?.usage?.completion_tokens, reasoningTokens: j?.usage?.completion_tokens_details?.reasoning_tokens }, model: String(j?.model ?? this.cfg.model) };
   }
 
   private anthropicRequest(req: { system: string; messages: Message[]; tools: ToolSpec[] }) {
@@ -176,6 +189,8 @@ export class ParleyProvider implements ModelProvider {
 
 /** Models that rejected temperature/max_tokens once; their requests use the reasoning-model parameters. */
 const REASONING_STYLE_MODELS = new Set<string>();
+/** Models whose endpoint rejected `reasoning_effort`; requests to them omit it. */
+const NO_EFFORT_MODELS = new Set<string>();
 
 let jsonCallCounter = 0;
 /** Extract one {"tool","args"} object from model text (optionally fenced). Invalid -> argsError, never executed. */

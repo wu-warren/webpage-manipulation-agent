@@ -6,6 +6,7 @@ import { ProviderError, type Message, type ModelProvider, type ToolSpec } from "
 import { TOOL_SCHEMAS, TOOL_DESCRIPTIONS, TOOL_NAMES, type ToolName } from "../tools/schemas";
 import { ToolExecutor, newRunState, isMutating, type RunState, type StepRecord, type VerificationRecord } from "../tools/executor";
 import { callRuntime } from "../runtime/bridge";
+import { settlePage } from "../browser/settle";
 
 export type RunStatus = "verified" | "applied" | "no_change" | "needs_clarification" | "refused" | "failed" | "partial";
 
@@ -24,7 +25,9 @@ export interface RunSummary {
   toolCalls: { name: string; ok: boolean; ms: number; error?: string }[];
   rounds: number;
   durationMs: number;
-  usage: { inputTokens: number; outputTokens: number };
+  usage: { inputTokens: number; outputTokens: number; reasoningTokens: number };
+  /** Where the run's wall-clock time went (ms). modelMs + toolMs + settleMs + the final check ≈ durationMs. */
+  timing: { settleMs: number; modelMs: number; toolMs: number; roundModelMs: number[] };
   model: string;
   isMock: boolean;
   rolledBack: boolean;
@@ -104,7 +107,8 @@ export async function runAgent(opts: {
   const exec = new ToolExecutor(opts.page, opts.runtimeKey, state);
   const messages: Message[] = [{ role: "user", content: userMessage(opts.instruction, opts.recipeHints) }];
   const toolCalls: RunSummary["toolCalls"] = [];
-  const usage = { inputTokens: 0, outputTokens: 0 };
+  const usage = { inputTokens: 0, outputTokens: 0, reasoningTokens: 0 };
+  const timing: RunSummary["timing"] = { settleMs: 0, modelMs: 0, toolMs: 0, roundModelMs: [] };
   const timeout = AbortSignal.timeout(limits.runTimeoutMs);
   const signal = AbortSignal.any([opts.signal, timeout]);
   let rounds = 0;
@@ -116,6 +120,10 @@ export async function runAgent(opts: {
   let stopReason = "";
 
   emit({ type: "started", at: Date.now(), model: provider.id, isMock: provider.isMock, recipeHints: opts.recipeHints.length });
+  // Pages are handed over as soon as their DOM is ready; let a still-loading page finish before inspecting it.
+  const s0 = Date.now();
+  await settlePage(opts.page, signal);
+  timing.settleMs = Date.now() - s0;
 
   outer: while (!finish) {
     if (rounds >= limits.maxRounds) {
@@ -128,9 +136,12 @@ export async function runAgent(opts: {
     }
     rounds++;
     let completion;
+    const m0 = Date.now();
     try {
       completion = await provider.complete({ system: SYSTEM_PROMPT, messages, tools: toolSpecs(), signal });
     } catch (e) {
+      timing.modelMs += Date.now() - m0;
+      timing.roundModelMs.push(Date.now() - m0);
       const pe = e instanceof ProviderError ? e : new ProviderError("unavailable", "Model call failed");
       stopReason = `model error: ${pe.message}`;
       emit({ type: "error", at: Date.now(), code: pe.code, message: pe.message });
@@ -139,7 +150,11 @@ export async function runAgent(opts: {
     model = completion.model ? `${provider.isMock ? "" : "parley:"}${completion.model}`.replace(/^parley:parley:/, "parley:") : provider.id;
     usage.inputTokens += completion.usage?.inputTokens ?? 0;
     usage.outputTokens += completion.usage?.outputTokens ?? 0;
-    emit({ type: "model", at: Date.now(), round: rounds, text: completion.text.slice(0, 500), toolCalls: completion.toolCalls.map((t) => t.name) });
+    usage.reasoningTokens += completion.usage?.reasoningTokens ?? 0;
+    const modelMs = Date.now() - m0;
+    timing.modelMs += modelMs;
+    timing.roundModelMs.push(modelMs);
+    emit({ type: "model", at: Date.now(), round: rounds, ms: modelMs, text: completion.text.slice(0, 500), toolCalls: completion.toolCalls.map((t) => t.name) });
     messages.push({ role: "assistant", content: completion.text, toolCalls: completion.toolCalls });
 
     if (completion.toolCalls.length === 0) {
@@ -183,6 +198,7 @@ export async function runAgent(opts: {
       const vBefore = state.verifications.length;
       const r = tc.argsError ? { ok: false, error: { code: "invalid_args", message: tc.argsError } } : await exec.execute(tc.name, tc.args);
       const ms = Date.now() - started;
+      timing.toolMs += ms;
       toolCalls.push({ name: tc.name, ok: r.ok, ms, ...(r.ok ? {} : { error: r.error?.code }) });
       emit({ type: "tool_result", at: Date.now(), name: tc.name, ok: r.ok, ms, summary: summarizeResult(tc.name, r), mutating: isMutating(tc.name) });
       const vs = state.verifications.slice(vBefore, vBefore + 40);
@@ -247,12 +263,13 @@ export async function runAgent(opts: {
     rounds,
     durationMs: Date.now() - t0,
     usage,
+    timing,
     model,
     isMock: provider.isMock,
     rolledBack,
     stopReason: stopReason || "finish",
   };
-  emit({ type: "final", at: Date.now(), status, message: summary.message, question: summary.question, steps: state.steps.length, toolCalls: toolCalls.length, rounds, durationMs: summary.durationMs, rolledBack, model, isMock: provider.isMock, usage });
+  emit({ type: "final", at: Date.now(), status, message: summary.message, question: summary.question, steps: state.steps.length, toolCalls: toolCalls.length, rounds, durationMs: summary.durationMs, timing, rolledBack, model, isMock: provider.isMock, usage });
   return summary;
 }
 
