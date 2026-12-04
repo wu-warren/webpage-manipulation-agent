@@ -315,7 +315,10 @@ export class ToolExecutor {
         if (ap.textColor) checks.push({ type: "min_contrast", refs: samples, min: 4.5 });
         const what = `${ap.fontSize}px, line-height ${ap.lineHeight}, letter-spacing ${ap.letterSpacing}em, word-spacing ${ap.wordSpacing}em${ap.maxLineLength ? `, lines ≤ ${ap.maxLineLength} characters` : ""}${ap.colors !== "keep" ? `, colors ${ap.colors}` : ""}`;
         const summary = `readability (${a.preset ?? "plain"}) on ${styledBlocks} text blocks in ${d.scope}: ${what}${leftUnchanged ? `; ${leftUnchanged} left unchanged (bigger text would be cut off there)` : ""}`;
-        const res = await this.autoVerify(name, d.stepId, summary, checks, { scope: d.scope, styledBlocks, leftUnchanged, applied: ap });
+        const res = await this.autoVerify(name, d.stepId, summary, checks, {
+          scope: d.scope, styledBlocks, leftUnchanged, applied: ap, textBlockRefs: samples,
+          note: "Styles are set on the text blocks inside the scope, not on the scope element itself (its own computed style is unchanged). Already verified; to re-check styles, use textBlockRefs.",
+        });
         if (res.ok && leftUnchanged) res.warnings = [`${leftUnchanged} text block(s) in narrow widgets were left unchanged because bigger text would be cut off there.`];
         return res;
       }

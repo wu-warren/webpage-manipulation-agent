@@ -1081,8 +1081,11 @@ function install(key: string): boolean {
           `${scope} :is(${BLOCKS}, ${HEADS.join(", ")})${keep} :is(a, span, em, strong, b, i, u, mark, abbr, cite, q, small, time, sup, sub, font) { font-family: inherit !important; letter-spacing: inherit !important; word-spacing: inherit !important; }`,
         ];
         if (colors) {
+          const chrome = "nav, aside, footer, form, [role=navigation], [role=complementary], [role=contentinfo]";
           rules.push(
-            `${scope} { background-color: ${colors.bg} !important; }`,
+            // root and the containers holding the text get the same background (color only, no geometry), so
+            // the reading area is one even surface instead of stripes behind each paragraph
+            `${scope}, ${scope} :is(div, section, article, main, header, figure, ul, ol, dl, table, tbody, thead, tr):not(${chrome}):not(${scope} :is(${chrome}) *):has(p, li, dd, blockquote, figcaption, h1, h2, h3, h4, h5, h6) { background-color: ${colors.bg} !important; }`,
             // the block's own background too, so text in a differently coloured widget keeps its contrast
             `${scope} :is(${BLOCKS}, ${HEADS.join(", ")})${keep} { color: ${colors.text} !important; background-color: ${colors.bg} !important; }`,
             `${scope} :is(${BLOCKS}, ${HEADS.join(", ")})${keep} :is(span, em, strong, b, i, u, abbr, cite, q, small, time, font) { color: inherit !important; }`,

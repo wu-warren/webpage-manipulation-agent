@@ -50,6 +50,10 @@ describe("readability tool and clipped-text guard (dev/news-grid.html)", () => {
       const r: any = await ex.execute("readability", { preset: "dyslexia" });
       expect(r.ok, JSON.stringify(r.error)).toBe(true);
       expect(r.data.verified).toEqual(["styles_applied(4 text blocks): pass", "text_not_clipped: pass", "contrast(4 text blocks): pass"]);
+      // the result points the model at the restyled text blocks (the scope element itself keeps its style)
+      expect(r.data.textBlockRefs).toHaveLength(4);
+      const check: any = await ex.execute("verify", { assertions: [{ type: "style", ref: r.data.textBlockRefs[0], property: "font-family", equals: r.data.applied.fontFamily }] });
+      expect(check.data.allPassed).toBe(true);
       const p = await styleOf(page, "#article-body > p:nth-of-type(3)");
       expect(p.fontSize).toBe("20px");
       expect(p.fontFamily).toMatch(/^"?Verdana/);
