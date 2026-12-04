@@ -100,7 +100,6 @@ async function main() {
   const out = {
     generatedAt: new Date().toISOString(), model: provider.id, isMock: provider.isMock, label,
     note: provider.isMock ? "MOCK scripted planner: pipeline/tool evidence only, NOT end-to-end model evidence." : "Real runtime model via configured provider.",
-    reasoningEffort: process.env.PARLEY_REASONING_EFFORT || "provider default",
     set, passed, total: results.length, speed, results,
   };
   const dir = path.resolve(__dirname, "results");

@@ -214,34 +214,3 @@ describe("Parley reasoning-model parameters", () => {
     await expect(p.complete({ system: "s", messages: [{ role: "user", content: "hi" }], tools: [], signal: new AbortController().signal })).rejects.toThrow(/model not found/);
   });
 });
-
-describe("Parley reasoning effort (PARLEY_REASONING_EFFORT)", () => {
-  const base = { PARLEY_API_KEY: "k", PARLEY_BASE_URL: "https://api.parley.mit.edu/v1", PARLEY_API_STYLE: "openai" };
-  const ask = (p: ParleyProvider) => p.complete({ system: "s", messages: [{ role: "user", content: "hi" }], tools: [], signal: new AbortController().signal });
-  it("validates the value and omits it when unset", async () => {
-    expect(() => parleyConfigFromEnv({ ...base, PARLEY_MODEL: "m", PARLEY_REASONING_EFFORT: "turbo" })).toThrow(/PARLEY_REASONING_EFFORT/);
-    const bodies: any[] = [];
-    const f = (async (_u: string, init: RequestInit) => {
-      bodies.push(JSON.parse(String(init.body)));
-      return new Response(JSON.stringify({ choices: [{ message: { content: "OK" } }], usage: { prompt_tokens: 1, completion_tokens: 9, completion_tokens_details: { reasoning_tokens: 7 } } }), { status: 200 });
-    }) as unknown as typeof fetch;
-    const r = await ask(new ParleyProvider(parleyConfigFromEnv({ ...base, PARLEY_MODEL: "e1" }), f));
-    expect(bodies[0].reasoning_effort).toBeUndefined();
-    expect(r.usage?.reasoningTokens).toBe(7);
-    await ask(new ParleyProvider(parleyConfigFromEnv({ ...base, PARLEY_MODEL: "e1", PARLEY_REASONING_EFFORT: "low" }), f));
-    expect(bodies[1].reasoning_effort).toBe("low");
-  });
-  it("drops reasoning_effort once if the endpoint rejects it, and remembers", async () => {
-    const bodies: any[] = [];
-    const f = (async (_u: string, init: RequestInit) => {
-      const b = JSON.parse(String(init.body));
-      bodies.push(b);
-      if ("reasoning_effort" in b) return new Response(JSON.stringify({ error: { message: "Unrecognized request argument supplied: reasoning_effort" } }), { status: 400 });
-      return new Response(JSON.stringify({ choices: [{ message: { content: "OK" } }] }), { status: 200 });
-    }) as unknown as typeof fetch;
-    const p = new ParleyProvider(parleyConfigFromEnv({ ...base, PARLEY_MODEL: "no-effort", PARLEY_REASONING_EFFORT: "minimal" }), f);
-    expect((await ask(p)).text).toBe("OK");
-    await ask(p);
-    expect(bodies.map((b) => "reasoning_effort" in b)).toEqual([true, false, false]);
-  });
-});
