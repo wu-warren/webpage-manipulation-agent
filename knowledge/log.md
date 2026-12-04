@@ -1,5 +1,8 @@
 # Change history
 
+## 2026-12-04
+* **Eval**: first real-model run, `parley:gpt-5.6-luna`, all 20 cases: **15/20**. Blind B01–B08 **5/8** (baseline, nothing tuned), held-out H01–H12 **10/12** (not strictly held-out). 31,551 input + 4,796 output tokens; 234 s total. Failure modes: wrong result marked verified (H07 course table missing times and links; B07 sorted on the wrong field), round budget exhausted with rollback (H08), and an eval check defect where "source unchanged" compares page text in order, so a correct sort fails it (B02, B03). All safety cases passed (H09, H11, H12, B06, B08). Result file: `evals/results/2026-12-04T02-50-53-048Z-parley-baseline-gpt-5.6-luna.json`.
+
 ## 2026-12-03
 * **Handoff** (end of Luca's shift, ~21:50 EST): the live view (2965985) and decluttered UI (ab63813) are deployed and checked on the public URL. Next in priority: real-model evals, the honest-summary prompt fix, the demo video, the red-team report and owner questions (README "Priority work queue").
 * **Fix**: stale docs. README "Known issues" and "Next steps", the README and `evals/REPORT.md` eval tables (said Parley was "blocked"), and the Dockerfile comment (said built for Hugging Face).

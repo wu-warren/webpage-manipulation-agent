@@ -161,7 +161,7 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | **Azure Container Apps deploy** (free via Azure for Students) | **Verified live** (2026-12-03): auto-deploy from `main`; real Parley runs on a fixture and on bbc.com ended `verified` at the public URL | `.github/workflows/deploy-azure.yml`, [Deployment](#deployment) |
 | **Browserbase remote browser** (optional, paid) | **Implemented, not verified.** No credentials. | Code only (`lib/browser/browserbase.ts`) |
 | **Upstash Redis store** (needed only for multi-instance/Vercel) | **Implemented, not verified.** | Code only (`lib/store/redis.ts`) |
-| End-to-end eval with a real LLM | **Not run yet** (Parley now works). | See [Evaluation](#evaluation) |
+| End-to-end eval with a real LLM | **Measured** (2026-12-04, `gpt-5.6-luna`): **15/20**. Blind **5/8**, held-out 10/12. All safety cases passed. | `evals/REPORT.md`, `evals/results/2026-12-04T02-50-53-048Z-parley-baseline-gpt-5.6-luna.json` |
 | **Any-public-site mode** (`APPROVED_DOMAINS=*`) | Implemented. URL and egress checks are unit-tested. The DNS-rebinding kill switch (`serverAddr` check) is **not tested**, because rebinding can't be simulated locally. | `tests/unit/security.test.ts` |
 
 ## Handoff for the next agent
@@ -183,7 +183,7 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | Allowed sites | `APPROVED_DOMAINS=*` (any public https site), chosen by the project owner. See `knowledge/security/threat-model.md`. |
 | Interactive live browser | **Deployed and verified live** (commit `2965985`). See "Live view" under [Architecture](#architecture) and the deploy status below. |
 | UI | **Decluttered and deployed** (commit `ab63813`): night theme after the MIT LIDS site, browser-style address bar, demo pages as cards that fill in a matching request, live page plus one status line, and a right panel with request, Run/Undo, result and steps (examples, details and OKF fold away). |
-| Real-model evals | **Not run.** The blind set (`fixtures/blind`, B01–B08) has never been run or tuned against. |
+| Real-model evals | **Baseline recorded** (2026-12-04): 15/20 overall, blind 5/8, held-out 10/12. See "First real-model baseline" in `evals/REPORT.md`. Any rerun after a fix is post-fix, not blind. |
 
 **Deploy status, UI (verified 2026-12-03, commit `ab63813`):** the deploy succeeded (test and deploy jobs) and `/api/health` returned ok. In a browser on the public URL, the start screen showed `gpt-5.6-luna`, and the "Coffee product grid" card opened the page with the live view running and the request filled in. No model run was made on this deploy; only the UI changed.
 
@@ -221,9 +221,11 @@ To re-check, run `gh run list -R wu-warren/webpage-manipulation-agent` and `curl
 
 ### Priority work queue
 
-1. **Real-model evals** (needed for the submission's measured results).
-   - Run `npm run eval -- --set all` (held-out H01–H12 plus blind B01–B08). Estimated cost: cents to about $1.
-   - Record results in `evals/REPORT.md`: model, timestamp, pass counts, failure modes and whether rollback worked. Fix failures, rerun, and label the reruns as post-fix.
+1. **Act on the eval baseline** (15/20; blind 5/8). See "First real-model baseline" in `evals/REPORT.md`.
+   - Make "verified" stronger for extraction (H07, B07): required table columns not all `unknown`, links carried over, and the sort field actually parsed.
+   - Make the B02/B03 "source unchanged" checks order-insensitive (an eval harness defect).
+   - Look at H08 (filter hit the 8-round budget; rollback worked).
+   - Rerun with `npm run eval -- --set all --label postfix-...` and record it as post-fix, not blind. The baseline run cost about 36k tokens.
 2. **Honest summaries** (small, and visible in the video). The final summary says "ignored instructions embedded in the page" even on pages with none. The cause is `lib/agent/prompt.ts` rule 1, which tells the model to say so. Make it conditional on actually finding page instructions, and add an eval check.
 3. **Demo video** (under 2 minutes; Serena per the meeting). The [Demo walkthrough](#demo-walkthrough-under-2-minutes) matches the new UI. Worth showing: click a demo card, Run, watch edits appear live, Undo; then click a link inside the page.
 4. **Red-team report** for presentations. Use `evals/REPORT.md` (template plus reproduction guide, including the live-view rows) and the security tests. Test against the deployed URL too.
@@ -508,7 +510,7 @@ Measured so far (local Chromium, 2026-12-03, MOCK planner only — **pipeline ev
 |---|---|---|
 | Mock planner, baseline | 6 | 3 crashes from a harness bug (`num` undefined); 1 real tool bug (quantity extraction ignored elements without class or id); 1 missing main-content fallback; 1 mock phrase-parsing limitation |
 | Mock planner, after fixes | 11 | Remaining failure H01 is a mock phrase-parsing limitation, not a tool failure |
-| **Parley (real LLM)** | **not run yet** | Parley works (verified live); the eval just hasn't been run. See the Priority work queue. |
+| **Parley `gpt-5.6-luna`, first run** (2026-12-04) | **10** (plus blind **5/8**; 15/20 overall) | Failures: wrong result marked verified (H07, B07), budget exhausted with rollback (H08), and an eval check that penalizes correct re-sorting (B02, B03). See `evals/REPORT.md`. |
 
 Details and the failure taxonomy are in [evals/REPORT.md](evals/REPORT.md). Results JSON goes to `evals/results/`.
 
