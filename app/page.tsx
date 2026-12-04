@@ -434,7 +434,7 @@ export default function Home() {
 
       <aside className="side">
         <div className="side-head">
-          <b>Page agent</b>
+          <b>Remix</b>
           <span className="model">{cfg?.model === "mock" ? "MOCK planner" : cfg?.model === "parley" ? `Parley · ${cfg.modelName}` : cfg ? "model not configured" : ""}</span>
         </div>
         <div className="chat" ref={chatRef} aria-live="polite">

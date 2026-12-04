@@ -8,6 +8,8 @@ import { TOOL_SCHEMAS, MUTATING, UNJOURNALED, type ToolName, type AssertionT, ty
 import { checkUrlSyntax, normalizeUrlInput } from "../security/urls";
 import { calculateUnitPrices, parsePrice, parseQuantity, type TargetUnit } from "./units";
 import { styleMatches } from "./style-match";
+import { convertRecipeLines } from "./recipe-units";
+import { enableNetworkAdBlock } from "../browser/guard";
 
 export interface ToolResult { ok: boolean; data?: unknown; error?: { code: string; message: string }; warnings?: string[] }
 
@@ -371,6 +373,34 @@ export class ToolExecutor {
         const checks: AssertionT[] = [];
         if (a.replace.trim() && !a.regex) checks.push({ type: "text_count", ref: a.ref, text: a.replace.slice(0, 200), caseSensitive: true, expected: -1 });
         return this.autoVerify(name, r.data.stepId, `replaced ${r.data.replaced} occurrence(s)`, checks, { replaced: r.data.replaced, truncatedAtMax: r.data.truncatedAtMax, samples: r.data.samples });
+      }
+
+      case "block_ads": {
+        const r = await this.rt<{ stepId: string; popupsBlocked: number; adSlotsHidden: number; watching: boolean; stillVisible: number; blocked: unknown[] }>("block_ads", { watch: a.watch, txId: tx });
+        if (!r.ok) return r;
+        // stop ad/popup scripts from loading at all for the rest of this browser session
+        enableNetworkAdBlock(this.page.context());
+        return this.autoVerify(name, r.data.stepId, `blocked ${r.data.popupsBlocked} popup(s)/overlay(s), hid ${r.data.adSlotsHidden} ad slot(s)${r.data.watching ? ", watching for new popups" : ""}`, [{ type: "protected_visible" }], { popupsBlocked: r.data.popupsBlocked, adSlotsHidden: r.data.adSlotsHidden, stillVisible: r.data.stillVisible, blocked: r.data.blocked });
+      }
+
+      case "convert_recipe_units": {
+        const results = convertRecipeLines(a.lines, a.to, a.scale ?? 1);
+        const applied: { from: string; to: string; why: string }[] = [];
+        const skipped: { line: string; why: string }[] = [];
+        for (const c of results) {
+          if (c.converted === null) {
+            skipped.push({ line: c.original.slice(0, 80), why: c.reason });
+            continue;
+          }
+          const r = await this.rt<{ stepId: string; replaced: number }>("replace_text", { find: c.original, replace: c.converted, ref: a.ref, maxReplacements: 1, txId: tx });
+          if (!r.ok || r.data.replaced === 0) {
+            skipped.push({ line: c.original.slice(0, 80), why: r.ok ? "line not found on page (copy it exactly)" : r.error.message });
+            continue;
+          }
+          applied.push({ from: c.original, to: c.converted, why: c.reason });
+        }
+        if (applied.length === 0) return err("nothing_converted", `No lines changed. ${skipped.slice(0, 5).map((s) => `"${s.line}": ${s.why}`).join("; ")}`.slice(0, 600));
+        return { ok: true, data: { converted: applied.length, skipped: skipped.length, applied: applied.slice(0, 40), skippedLines: skipped.slice(0, 20) } };
       }
 
       case "set_text":
