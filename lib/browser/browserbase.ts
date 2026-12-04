@@ -49,7 +49,7 @@ export class BrowserbaseAdapter implements BrowserAdapter {
       return await this.withPage(handle, async (page) => {
         page.on("dialog", (d) => d.dismiss().catch(() => {}));
         await page.goto(url, { waitUntil: "domcontentloaded", timeout: 20_000 });
-        await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {});
+        { await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {}); await page.waitForLoadState("networkidle", { timeout: 2_500 }).catch(() => {}); }
         return { handle, finalUrl: page.url(), title: await page.title() };
       });
     } catch (e) {

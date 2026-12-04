@@ -34,10 +34,30 @@ export function isPrivateIP(ip: string): boolean {
   return true;
 }
 
-/** Accepts what a browser address bar accepts: adds https:// when the scheme is missing. */
+/**
+ * Search engine for non-URL address-bar text. Default: Wikipedia search. Observed 2026-12-04 with the
+ * headless browser: Google, DuckDuckGo, Brave, Startpage, Mojeek and Ecosia return CAPTCHA/403/challenge
+ * pages and Bing keeps its results visibility:hidden. Override with SEARCH_URL (query appended, URL-encoded).
+ */
+export function searchUrlPrefix(): string {
+  const v = process.env.SEARCH_URL;
+  return v && /^https:\/\/[^\s]+$/.test(v) ? v : "https://en.wikipedia.org/w/index.php?fulltext=1&search=";
+}
+
+/** True when address-bar text is a search query rather than a URL (like Chrome's omnibox). */
+export function looksLikeSearch(t: string): boolean {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t) || /^(about|data|javascript|mailto|file):/i.test(t)) return false;
+  if (/\s/.test(t)) return true;
+  const host = t.split(/[/?#]/)[0]!;
+  return !host.includes(".") && !/^localhost(:\d+)?$/i.test(host) && !/^\[[0-9a-f:]+\]/i.test(host);
+}
+
+/** Accepts what a browser address bar accepts: search text becomes a web search; adds https:// when the scheme is missing. */
 export function normalizeUrlInput(raw: string): string {
   const t = (raw ?? "").trim();
-  if (/^[a-z][a-z0-9+.-]*:/i.test(t)) return t;
+  if (!t) return t;
+  if (looksLikeSearch(t)) return searchUrlPrefix() + encodeURIComponent(t);
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t) || /^(about|data|javascript|mailto|file):/i.test(t)) return t;
   return "https://" + t;
 }
 

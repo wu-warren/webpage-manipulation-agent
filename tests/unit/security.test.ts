@@ -25,6 +25,19 @@ describe("URL policy (only private-network hosts are blocked)", () => {
     for (const u of ["https://en.wikipedia.org/wiki/Coffee", "http://example.org/", "https://example.org:8443/x", "https://evil.com/", "news.ycombinator.com", "https://8.8.8.8/", "https://fixtures.wma.invalid/dev/grocery-a.html"])
       expect(checkUrlSyntax(u).ok, u).toBe(true);
   });
+  it("address bar: search text goes to the search engine, hosts get https://", async () => {
+    const { normalizeUrlInput } = await import("@/lib/security/urls");
+    expect(normalizeUrlInput("alan turing")).toBe("https://en.wikipedia.org/w/index.php?fulltext=1&search=alan%20turing");
+    expect(normalizeUrlInput("enigma")).toBe("https://en.wikipedia.org/w/index.php?fulltext=1&search=enigma");
+    expect(normalizeUrlInput("what is 2+2?")).toBe("https://en.wikipedia.org/w/index.php?fulltext=1&search=what%20is%202%2B2%3F")
+    process.env.SEARCH_URL = "https://www.google.com/search?q=";
+    expect(normalizeUrlInput("enigma")).toBe("https://www.google.com/search?q=enigma");
+    delete process.env.SEARCH_URL;;
+    expect(normalizeUrlInput("en.wikipedia.org/wiki/Enigma")).toBe("https://en.wikipedia.org/wiki/Enigma");
+    expect(normalizeUrlInput("example.com:8080/x")).toBe("https://example.com:8080/x");
+    expect(normalizeUrlInput("http://example.org")).toBe("http://example.org");
+    expect(normalizeUrlInput("localhost:3000")).toBe("https://localhost:3000");
+  });
   it("classifies private and reserved IPs", () => {
     for (const ip of ["10.0.0.1", "172.16.5.4", "192.168.1.1", "127.0.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "224.0.0.1"]) expect(isPrivateIP(ip), ip).toBe(true);
     for (const ip of ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"]) expect(isPrivateIP(ip), ip).toBe(false);

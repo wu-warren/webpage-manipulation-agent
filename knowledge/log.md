@@ -1,6 +1,7 @@
 # Change history
 
 ## 2026-12-04
+* **Create**: address bar treats non-URL text as a search (`SEARCH_URL`, default Wikipedia search). Tested 2026-12-04 with headless Chromium: Google, DuckDuckGo, Brave, Startpage, Mojeek and Ecosia returned CAPTCHA/403/challenge pages; Bing loaded results but kept them `visibility:hidden`. Disguising the browser to pass these checks was not done. Pages now also wait up to 2.5 s for network idle after navigation so client-rendered content is in the screenshot.
 * **Decision (owner request)**: removed all content guardrails; the only limit is technical ability. Removed the domain allowlist, protected regions, price/label filters, CSS allowlist, contrast guard and automatic source-unchanged rollback. Kept the private-network/metadata block, session ownership, rate limits and the undo journal. Budgets raised to 25 rounds / 80 tool calls / 240 s.
 * **Create**: new tools `replace_text` (cross-node, whitespace/quote/dash tolerant, regex), `set_text`, `set_html`, `insert_html`, `remove_elements`, `set_attributes`, `add_css`, `read_text`, `run_script`, `click`, `type_text`, `press_key`, `scroll`, `navigate`, `go_back`, `go_forward`, `reload`, `wait`. All DOM edits are journaled and undoable; scripts, input and navigation are not.
 * **Create**: browser-style UI (tab, back/forward/reload, address bar, click and typing forwarded to the remote page) with a 300px chat sidebar; default page is Wikipedia; fixture picker removed. New routes `/api/session/[id]/navigate` and `/input`.

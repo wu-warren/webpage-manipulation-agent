@@ -80,7 +80,7 @@ export class LocalAdapter implements BrowserAdapter {
     page.on("dialog", (d) => d.dismiss().catch(() => {}));
     try {
       await page.goto(url, { waitUntil: "domcontentloaded", timeout: 20_000 });
-      await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {});
+      { await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {}); await page.waitForLoadState("networkidle", { timeout: 2_500 }).catch(() => {}); }
     } catch (e) {
       await context.close();
       throw new Error(`Page failed to load: ${(e as Error).message.split("\n")[0]}`);

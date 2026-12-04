@@ -458,7 +458,7 @@ export class ToolExecutor {
         } catch (e) {
           return err("navigation_failed", String((e as Error).message).split("\n")[0]!.slice(0, 300));
         }
-        await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {});
+        { await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {}); await page.waitForLoadState("networkidle", { timeout: 2_500 }).catch(() => {}); }
         const nav = name === "reload" || page.url() !== before;
         if (nav) this.markNavigated();
         this.state.unjournaled.push({ tool: name, summary: `${name} → ${this.safeUrl()}` });
@@ -528,7 +528,7 @@ export class ToolExecutor {
     await this.page.waitForLoadState("domcontentloaded", { timeout: 8_000 }).catch(() => {});
     const nav = this.page.url() !== before;
     if (nav) {
-      await this.page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {});
+      { await this.page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {}); await this.page.waitForLoadState("networkidle", { timeout: 2_500 }).catch(() => {}); }
       this.markNavigated();
     }
     return nav;

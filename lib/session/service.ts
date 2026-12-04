@@ -394,7 +394,7 @@ export async function navigateSession(id: string, ownerId: string, nav: NavActio
         } catch (e) {
           throw new HttpError(502, "navigation_failed", (e as Error).message.split("\n")[0]!.slice(0, 200));
         }
-        await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {});
+        { await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {}); await page.waitForLoadState("networkidle", { timeout: 2_500 }).catch(() => {}); }
         return { url: page.url(), title: await page.title().catch(() => "") };
       });
       for (const t of s.transactions) t.undone = true; // the old document and its edits are gone
@@ -428,7 +428,7 @@ export async function inputSession(id: string, ownerId: string, input: PageInput
         await page.waitForTimeout(500);
         await page.waitForLoadState("domcontentloaded", { timeout: 8_000 }).catch(() => {});
         const navigated = page.url() !== before;
-        if (navigated) await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {});
+        if (navigated) { await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {}); await page.waitForLoadState("networkidle", { timeout: 2_500 }).catch(() => {}); }
         return { navigated, url: page.url(), title: await page.title().catch(() => "") };
       });
       if (r.navigated) for (const t of s.transactions) t.undone = true;
