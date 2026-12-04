@@ -72,4 +72,14 @@ describe("agent loop (mock planner)", () => {
     const labels = await adapter.withPage(handle, (p) => p.$$eval("[data-wma-generated]", (els) => els.length));
     expect(labels).toBe(0);
   });
+
+  it("reduce_motion that leaves something moving is kept but reported partial, never verified", async () => {
+    const { summary } = await run("dev/motion.html", "I have photosensitive epilepsy, stop every animation");
+    expect(summary.steps.map((s) => s.tool)).toEqual(["reduce_motion"]);
+    expect(summary.steps[0]!.verified).toBe(false); // the CSS background GIF still changes between screenshots
+    expect(summary.status).toBe("partial");
+    expect(summary.message).toMatch(/not fully verified/);
+    const kept = await adapter.withPage(handle, (p) => p.evaluate(() => document.querySelectorAll('[data-wma-generated="motion"]').length));
+    expect(kept).toBe(1); // not rolled back
+  });
 });

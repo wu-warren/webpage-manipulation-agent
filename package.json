@@ -14,6 +14,7 @@
     "test": "vitest run",
     "test:browser": "vitest run --config vitest.browser.config.mts",
     "eval": "tsx evals/run.ts",
+    "update-fx": "tsx scripts/update-fx.ts",
     "generate": "tsx scripts/generate.ts",
     "predev": "npm run generate",
     "prebuild": "npm run generate",

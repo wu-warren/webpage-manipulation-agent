@@ -6,6 +6,8 @@
  * non-enumerable, non-writable property whose name is a per-session secret nonce.
  * Hostile page scripts can still tamper with DOM prototypes; see knowledge/security/threat-model.md.
  */
+import { layoutProblems, type LayoutBox, type LayoutMetrics } from "../tools/summary";
+import { scanValues, numberContext, VALUE_BREAK } from "../tools/convert";
 
 type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
 
@@ -16,7 +18,9 @@ type Patch =
   | { kind: "order"; parent: Element; prev: Node[]; next: Node[] }
   | { kind: "text"; node: Text; prev: string; next: string }
   | { kind: "children"; el: Element; prev: Node[]; next: Node[] }
-  | { kind: "remove"; node: ChildNode; parent: Node; before: Node | null };
+  | { kind: "remove"; node: ChildNode; parent: Node; before: Node | null }
+  /** Effects that are not plain DOM edits (paused media/animations, listeners, observers): fixed runtime closures. */
+  | { kind: "custom"; label: string; undo: () => string | null; intact: () => boolean };
 
 interface Step {
   id: string;
@@ -33,6 +37,20 @@ interface Group {
   links: string[];
 }
 
+/** Text nodes gathered by collect_text_segments for one translate_page call (only the latest is kept). */
+interface TextCollection {
+  id: string;
+  root: Element;
+  nodes: Text[];
+  /** nodeValue at collection time (apply skips nodes the page changed since) */
+  values: string[];
+  /** whitespace-normalized text split into <= maxChars parts at sentence/space boundaries */
+  parts: string[][];
+  lead: string[];
+  trail: string[];
+  anchors: { el: Element; href: string | null }[];
+}
+
 class ToolError extends Error {
   code: string;
   constructor(code: string, message: string) {
@@ -43,12 +61,34 @@ class ToolError extends Error {
 
 const GEN_ATTR = "data-wma-generated";
 const HIDDEN_ATTR = "data-wma-hidden";
+/** Scope marker set on the readability root; its value is the step id the generated stylesheet targets. */
+const SCOPE_ATTR = "data-wma-readability";
+/** Marks text blocks the readability step leaves unchanged because bigger text would be cut off there. */
+const RX_ATTR = "data-wma-rx";
+/** Text blocks measured by the clipping guard and restyled by readability. */
+const TEXT_BLOCK_SEL = "p, li, dd, dt, blockquote, figcaption, td, th, h1, h2, h3, h4, h5, h6";
+const READ_COLORS: Record<string, { text: string; bg: string; link: string }> = {
+  soft: { text: "#1f1f1f", bg: "#fbf7ec", link: "#0b4f9c" },
+  high_contrast: { text: "#000000", bg: "#ffffff", link: "#0000cc" },
+  dark: { text: "#f2f2f2", bg: "#121212", link: "#9ec5ff" },
+};
 const MAX_WALK = 20000;
 const TEXT_CAP = 500;
 
 const PRICE_RE = /(?:[$€£¥]\s?\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s?(?:USD|EUR|GBP|€)\b)/;
 const QTY_RE =
-  /\d+(?:\.\d+)?\s*(?:fl\.?\s?oz|oz|ounces?|lbs?|pounds?|kg|g|grams?|mg|ml|mL|l|L|liters?|litres?|gal|gallons?|qt|quarts?|pt|pints?|ct|count|pcs|pieces|pack|pk|each|rolls|pods|bags|tablets|capsules)\b/i;
+  /\d+(?:\.\d+)?[\s-]*(?:fl\.?\s?oz|oz|ounces?|lbs?|pounds?|kg|g|grams?|mg|ml|mL|l|L|liters?|litres?|gal|gallons?|qt|quarts?|pt|pints?|ct|count|pcs|pieces|pack|pk|each|rolls|pods|bags|tablets|capsules)\b/i;
+// A real amount of product (mass/volume), as opposed to a bare count like "1 Count (Pack of 1)".
+const MEASURE_RE = /\d+(?:\.\d+)?[\s-]*(?:fl\.?\s?oz|oz|ounces?|lbs?|pounds?|kg|g|grams?|mg|ml|l|liters?|litres?|gal|gallons?|qt|quarts?|pt|pints?)\b/i;
+// Nutrition facts, not package sizes: "6g Protein", "24g of 100% Whey Protein Per Serving", "11g Collagen per Scoop".
+const NUTRIENT_AFTER = /^[^,;|·•()]{0,40}?\b(?:protein|fat|sat(?:urated)?|sugars?|carbs?|carbohydrates?|fib(?:er|re)|sodium|caffeine|calories|cholesterol|potassium|bcaas?|collagen|creatine|electrolytes?)\b|^[^,;|·•()]{0,40}?\bper\s+(?:serving|scoop|bar|cup|piece|capsule|tablet|stick|portion)\b/i;
+/** True if the text states a package amount (not just a nutrition fact like "6g Protein"). */
+function statesAmount(t: string): boolean {
+  for (const m of t.matchAll(new RegExp(MEASURE_RE.source, "gi"))) {
+    if (!NUTRIENT_AFTER.test(t.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 60))) return true;
+  }
+  return false;
+}
 const CODE_RE = /\b(?:[A-Z]{2,5}\s?-?\d{1,4}[A-Z]?|\d{1,2}\.\d{2,4}[A-Z]?)\b/;
 const DISTRACTION_TOKENS = new Set([
   "ad", "ads", "advert", "advertisement", "banner", "promo", "promotion", "popup", "modal", "cookie", "cookies",
@@ -70,7 +110,12 @@ function install(key: string): boolean {
   const groups = new Map<string, Group>();
   const steps: Step[] = [];
   const ownDetached = new WeakSet<Node>();
+  const agentPlaceholders = new WeakMap<Element, string | null>();
   let targetCounter = 0;
+  let collectionCounter = 0;
+  let latestCollection: TextCollection | null = null;
+  /** text nodes written by apply_text_segments and still holding that text: a repeat call skips them */
+  const translatedNodes = new WeakMap<Text, { value: string; to: string }>();
   let externalMutations = 0;
   const observer = new MutationObserver((records) => {
     externalMutations += records.length;
@@ -278,6 +323,7 @@ function install(key: string): boolean {
     step.patches.push({ kind: "style", el, prop, prev, prevPrio, next: el.style.getPropertyValue(prop), nextPrio: prio, hadStyleAttr });
   }
   function setAttr(step: Step, el: Element, name: string, value: string | null) {
+    if (name === "placeholder") agentPlaceholders.set(el, value); // reduce_motion's placeholder pin must not revert this
     const prev = el.getAttribute(name);
     if (value === null) el.removeAttribute(name);
     else el.setAttribute(name, value);
@@ -379,6 +425,7 @@ function install(key: string): boolean {
       }
       case "attr": {
         if (!p.el.isConnected) return "element detached";
+        if (p.name === "placeholder") agentPlaceholders.set(p.el, p.prev);
         if (p.prev === null) p.el.removeAttribute(p.name);
         else p.el.setAttribute(p.name, p.prev);
         return null;
@@ -414,6 +461,13 @@ function install(key: string): boolean {
         }
         for (const n of p.prev) p.parent.appendChild(n);
         return same ? null : "children reordered externally before undo";
+      }
+      case "custom": {
+        try {
+          return p.undo();
+        } catch (e) {
+          return `${p.label}: ${String((e as Error).message).slice(0, 80)}`;
+        }
       }
     }
   }
@@ -533,6 +587,152 @@ function install(key: string): boolean {
   function struck(el: Element): boolean {
     return !!el.closest("del, s, strike, [class*=was], [class*=old-price], [class*=original], [class*=strike], [class*=compare]");
   }
+
+  // ---------- price extraction ----------
+  // A product card usually shows one live price next to look-alikes: a reference price ("Typical: $14.96",
+  // struck through), a unit price ("($0.48/ounce)") and conditional amounts ("FREE delivery on $25 of items",
+  // "Save $5 with coupon"). Big-retailer markup also splits the live price across elements ("$" "15" "." "27")
+  // and keeps the whole value only in visually hidden screen-reader text.
+  const PRICE_FULL_RE = new RegExp(`^(?:${PRICE_RE.source})$`);
+  const REFERENCE_BEFORE = /\b(?:list|typical|was|reg(?:ular)?|msrp|rrp|retail|orig(?:inal)?|compare(?:\s+at)?)\s*(?:price)?\s*:?\s*$/i;
+  // Thresholds, savings and other sellers' offers: "on $25 of items", "Save $5.00 when you buy $20.00 of select
+  // items", "More Buying Choices $33.97 (6 new offers)".
+  const CONDITIONAL_BEFORE = /\b(?:on|over|above|orders?|spend|save|saving|earn|credit|coupon|minimum|buy|choices|offers?\s+from)\s*$/i;
+  const CONDITIONAL_AFTER = /^\s*(?:off\b|of\s+(?:items|eligible|qualifying|select)|or\s+more\b|with\s+(?:coupon|subscribe)|in\s+(?:credit|rewards)|back\b|cash\s?back|\(?\s*\d+\s+(?:new|used)\b)/i;
+  const UNIT_AFTER = /^\s*\)?\s*(?:\/|per\b)/i;
+  type PriceHit = { el: Element; text: string; before: string; after: string; standalone: boolean };
+  function isStruck(el: Element, item: Element): boolean {
+    if (struck(el) || el.closest("[data-a-strike=true]")) return true;
+    for (let cur: Element | null = el; cur && cur !== item.parentElement; cur = cur.parentElement) {
+      if (getComputedStyle(cur).textDecorationLine.includes("line-through")) return true;
+    }
+    return false;
+  }
+  function compact(s: string): string {
+    return s.replace(/\s+/g, "");
+  }
+  /**
+   * Text of a price split across elements. A visually hidden decimal separator is kept ("$" "15" "." "27"
+   * with the "." hidden) because big retailers hide it and show the cents raised; other hidden text is not
+   * (hidden digits could change the value). Raised cents with no separator at all ("$15<sup>27</sup>") get one.
+   */
+  function splitPriceText(el: Element, visible: Text[]): string | null {
+    const vis = new Set<Node>(visible);
+    let out = "";
+    const tw = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let n: Node | null;
+    let lastVisible: Text | null = null;
+    while ((n = tw.nextNode())) {
+      const v = compact(n.nodeValue || "");
+      if (!v) continue;
+      if (vis.has(n)) {
+        out += v;
+        lastVisible = n as Text;
+      } else if (/^[.,]$/.test(v) && !isGenerated(n.parentElement)) out += v;
+    }
+    if (!/[.,]\d{1,2}$/.test(out) && lastVisible && /^\d{2}$/.test(compact(lastVisible.nodeValue || ""))) {
+      const p = lastVisible.parentElement!;
+      const cs = getComputedStyle(p);
+      const prev = visible[visible.indexOf(lastVisible) - 1];
+      const prevSize = prev?.parentElement ? parseFloat(getComputedStyle(prev.parentElement).fontSize) : NaN;
+      const raised = p.tagName === "SUP" || /^(super|top|text-top)$/.test(cs.verticalAlign) || (Number.isFinite(prevSize) && parseFloat(cs.fontSize) < prevSize * 0.8);
+      if (raised) out = out.slice(0, -2) + "." + out.slice(-2);
+    }
+    return out || null;
+  }
+  /** The nearest block-level ancestor of el inside item (the "line" a price sits on); item itself if none. */
+  function closestBlock(el: Element, item: Element): Element {
+    for (let cur: Element | null = el; cur && cur !== item; cur = cur.parentElement) {
+      const d = getComputedStyle(cur).display;
+      if (d === "block" || d === "flex" || d === "grid" || d === "list-item" || d === "table-row") return cur;
+    }
+    return item;
+  }
+  function extractPrice(item: Element): { value: string | null; source: string | null; warning?: string; el?: Element } {
+    // Visible text nodes of the item, concatenated with offsets so a hit's surrounding text can be read
+    // across element boundaries ("$0.48" + "/ounce)" live in different nodes on many sites).
+    const nodes: Text[] = [];
+    const starts: number[] = [];
+    let full = "";
+    const tw = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
+    let n: Node | null;
+    while ((n = tw.nextNode())) {
+      const p = n.parentElement;
+      if (!p || isGenerated(p) || /^(SCRIPT|STYLE|NOSCRIPT)$/.test(p.tagName)) continue;
+      // ignore text hidden by the page (hidden-text injection), unless the whole item is hidden by us
+      if (!isVisible(p) && !item.hasAttribute(HIDDEN_ATTR)) continue;
+      nodes.push(n as Text);
+      starts.push(full.length);
+      full += n.nodeValue || "";
+    }
+    const hits: PriceHit[] = [];
+    const ctx = (from: number, to: number, text: string) => {
+      const before = full.slice(Math.max(0, from - 30), from);
+      // Screen-reader copies repeat the same value right after it ("$0.48$0.48/ounce"): skip the repeat.
+      let after = full.slice(to, to + 40);
+      const c = compact(after);
+      if (c.startsWith(text)) after = c.slice(text.length);
+      return { before, after };
+    };
+    // 1. whole prices inside one text node
+    const globalRe = new RegExp(PRICE_RE.source, "g");
+    nodes.forEach((t, i) => {
+      const v = t.nodeValue || "";
+      for (const m of v.matchAll(globalRe)) {
+        const text = compact(m[0]);
+        const from = starts[i]! + (m.index ?? 0);
+        const p = t.parentElement!;
+        hits.push({ el: p, text, ...ctx(from, from + m[0].length, text), standalone: PRICE_FULL_RE.test(compact(v)) && p.children.length === 0 });
+      }
+    });
+    // 2. prices split across elements: the smallest element whose visible text is exactly one price
+    //    while none of its text nodes holds the whole value
+    const split: { el: Element; first: number; last: number; text: string }[] = [];
+    walk(item, (el) => {
+      const idx: number[] = [];
+      nodes.forEach((t, i) => {
+        if (el.contains(t)) idx.push(i);
+      });
+      if (idx.length < 2) return;
+      if (idx.some((i) => PRICE_RE.test(nodes[i]!.nodeValue || ""))) return;
+      const text = splitPriceText(el, idx.map((i) => nodes[i]!));
+      if (!text || text.length > 24 || !PRICE_FULL_RE.test(text)) return;
+      split.push({ el, first: idx[0]!, last: idx[idx.length - 1]!, text });
+    });
+    for (const s of split) {
+      if (split.some((o) => o !== s && s.el.contains(o.el))) continue; // keep the smallest
+      const last = nodes[s.last]!;
+      hits.push({ el: s.el, text: s.text, ...ctx(starts[s.first]!, starts[s.last]! + (last.nodeValue || "").length, s.text), standalone: true });
+    }
+    const live: PriceHit[] = [];
+    const ignored = { reference: 0, conditional: 0 };
+    for (const h of hits) {
+      if (UNIT_AFTER.test(h.after) || /unit|per-|psu/.test(tokens(h.el).join(" "))) continue; // already a unit price
+      if (isStruck(h.el, item) || REFERENCE_BEFORE.test(h.before)) {
+        ignored.reference++;
+        continue;
+      }
+      if (CONDITIONAL_BEFORE.test(h.before) || CONDITIONAL_AFTER.test(h.after)) {
+        ignored.conditional++;
+        continue;
+      }
+      live.push(h);
+    }
+    const notes = [ignored.reference ? "struck-through price ignored" : "", ignored.conditional ? "conditional amount ignored (e.g. 'on $25 of items')" : ""].filter(Boolean);
+    const note = (extra?: string) => [extra, ...notes].filter(Boolean).join("; ") || undefined;
+    const texts = Array.from(new Set(live.map((h) => h.text)));
+    if (texts.length === 0) return { value: null, source: null, warning: hits.length ? note("no live price found") : undefined };
+    if (texts.length === 1) return { value: texts[0]!, source: shortDesc(live[0]!.el), warning: note(), el: live[0]!.el };
+    const standalone = Array.from(new Set(live.filter((h) => h.standalone).map((h) => h.text)));
+    if (standalone.length === 1) {
+      const h = live.find((x) => x.standalone)!;
+      return { value: standalone[0]!, source: shortDesc(h.el), warning: note("multiple prices; used the price shown on its own"), el: h.el };
+    }
+    const preferred = live.filter((h) => /price|cost|amount/.test(tokens(h.el).join(" ")));
+    const ptexts = Array.from(new Set(preferred.map((h) => h.text)));
+    if (ptexts.length === 1) return { value: ptexts[0]!, source: shortDesc(preferred[0]!.el), warning: note("multiple prices; used element marked as price"), el: preferred[0]!.el };
+    return { value: null, source: null, warning: note(`ambiguous: ${texts.length} different prices (${texts.slice(0, 3).join(", ")})`) };
+  }
   // Hint words match by stem and by a few synonyms, so "meeting time" finds "Meets" and "credits" finds "Units".
   const HINT_SYNONYMS: string[][] = [
     ["time", "meet", "schedul", "when", "hour", "day", "session"],
@@ -578,41 +778,17 @@ function install(key: string): boolean {
       return { value: href, source: shortDesc(a) };
     }
     if (kind === "price") {
-      // Text-node level so "<s>$15.99</s> $13.49" yields the live price only.
-      const hits: { el: Element; text: string; struck: boolean }[] = [];
-      const tw = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
-      let n: Node | null;
-      const globalRe = new RegExp(PRICE_RE.source, "g");
-      while ((n = tw.nextNode())) {
-        const p = n.parentElement;
-        if (!p || isGenerated(p) || /^(SCRIPT|STYLE)$/.test(p.tagName)) continue;
-        // ignore text hidden by the page (hidden-text injection), unless the whole item is hidden by us
-        if (!isVisible(p) && !item.hasAttribute(HIDDEN_ATTR)) continue;
-        const v = n.nodeValue || "";
-        for (const m of v.matchAll(globalRe)) {
-          const after = v.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 12);
-          if (/^\s*(\/|per\b)/i.test(after)) continue; // already a unit price, e.g. "$0.50/oz"
-          if (/unit|per-|psu/.test(tokens(p).join(" "))) continue;
-          hits.push({ el: p, text: m[0].replace(/\s+/g, ""), struck: struck(p) });
-        }
-      }
-      const live = hits.filter((h) => !h.struck);
-      const texts = Array.from(new Set(live.map((h) => h.text)));
-      if (texts.length === 0) return { value: null, source: null, warning: hits.length ? "only struck-through prices found" : undefined };
-      if (texts.length > 1) {
-        const preferred = live.filter((h) => /price|cost|amount/.test(tokens(h.el).join(" ")));
-        const ptexts = Array.from(new Set(preferred.map((h) => h.text)));
-        if (ptexts.length === 1) return { value: ptexts[0]!, source: shortDesc(preferred[0]!.el), warning: "multiple prices; used element marked as price" };
-        return { value: null, source: null, warning: `ambiguous: ${texts.length} different prices (${texts.slice(0, 3).join(", ")})` };
-      }
-      const strikeNote = hits.length > live.length ? "struck-through price ignored" : undefined;
-      return { value: texts[0]!, source: shortDesc(live[0]!.el), warning: strikeNote };
+      const { el: _el, ...r } = extractPrice(item);
+      return r;
     }
     if (kind === "quantity") {
       const prefer = /size|weight|qty|quantity|volume|amount|unit|count|pack/;
       const cands = smallestMatching(item, QTY_RE, prefer, null).filter((e) => !PRICE_RE.test(sourceText(e)) || !/\/|per/i.test(sourceText(e)));
       const shown = cands.filter((e) => isVisible(e) || item.hasAttribute(HIDDEN_ATTR));
-      const preferred = shown.find((e) => prefer.test(tokens(e).join(" "))) || shown[0];
+      // Prefer text that states an amount (oz, g, ml...) over bare counts such as "1 Count (Pack of 1)".
+      const measured = shown.filter((e) => statesAmount(sourceText(e)));
+      const pool = measured.length ? measured : shown;
+      const preferred = pool.find((e) => prefer.test(tokens(e).join(" "))) || pool[0];
       if (!preferred) return { value: null, source: null };
       return { value: clean(sourceText(preferred), 120), source: shortDesc(preferred) };
     }
@@ -701,7 +877,1018 @@ function install(key: string): boolean {
       b = lum(bg);
     return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
   }
+  // ---------- summary placement ----------
+  // A generated summary must sit in normal block flow: never as a flex/grid item next to the title.
+  function cssVisible(el: Element): boolean {
+    if (!el.isConnected) return false;
+    const he = el as HTMLElement;
+    return typeof he.checkVisibility !== "function" || he.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+  }
+  function boxOf(el: Element | null): LayoutBox | null {
+    if (!el || !cssVisible(el)) return null;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    const lh = parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) || 16) * 1.2;
+    return { w: Math.round(r.width), h: Math.round(r.height), lines: Math.max(1, Math.round(r.height / lh)) };
+  }
+  function pageH1(): Element | null {
+    return Array.from(document.querySelectorAll("h1")).find((h) => !isGenerated(h) && isVisible(h)) ?? null;
+  }
+  function layoutMetrics(parent: Element, block: Element | null): LayoutMetrics {
+    return {
+      h1: boxOf(pageH1()),
+      main: boxOf(mainContent()),
+      parent: boxOf(parent),
+      // CSS visibility, not size: a neighbour squeezed to 0px must stay in the list (as 0) to be compared
+      siblings: Array.from(parent.children).filter((c) => !isGenerated(c) && cssVisible(c)).slice(0, 30).map((c) => Math.round(c.getBoundingClientRect().width)),
+      block: block && isVisible(block) ? boxOf(block) : null,
+      scrollW: document.documentElement.scrollWidth,
+      clientW: document.documentElement.clientWidth,
+    };
+  }
+  /** Why a block child would not lay out as a full-width block here (null = fine). */
+  function rowLayout(el: Element): string | null {
+    const cs = getComputedStyle(el);
+    const d = cs.display;
+    if (/flex/.test(d) && !cs.flexDirection.startsWith("column")) return "a flex row";
+    if (/grid/.test(d)) return "a grid";
+    if (/^(inline|contents|none|ruby)$/.test(d) || /^(inline-)?table($|-(row|column|header|footer|caption))/.test(d)) return `display:${d}`;
+    return null;
+  }
+  function unsuitableParent(el: Element | null): string | null {
+    if (!el || el === document.documentElement || !document.body || !document.body.contains(el)) return "not in the page body";
+    if (isGenerated(el)) return "inside generated content";
+    if (/^(P|H[1-6]|A|BUTTON|LABEL|UL|OL|DL|TABLE|THEAD|TBODY|TFOOT|TR|SELECT|OPTION|TEXTAREA|PRE|PICTURE|SUMMARY|svg)$/.test(el.tagName)) return `<${el.tagName.toLowerCase()}> cannot hold a block`;
+    if (!cssVisible(el)) return "container is hidden";
+    const row = rowLayout(el);
+    if (row) return `container is ${row}`;
+    for (let cur: Element | null = el; cur && cur !== document.body; cur = cur.parentElement) {
+      const pos = getComputedStyle(cur).position;
+      if (pos === "fixed" || pos === "sticky") return `inside a ${pos} region`;
+    }
+    return null;
+  }
+  function firstSubstantialParagraph(root: Element): Element | null {
+    const skip = "table, figure, aside, nav, header, footer, blockquote, dialog, form, li, [role=note], [role=navigation], [role=complementary], [role=dialog]";
+    let fallback: Element | null = null;
+    for (const p of Array.from(root.querySelectorAll("p")).slice(0, 400)) {
+      if (isGenerated(p) || !isVisible(p)) continue;
+      const blocker = p.parentElement?.closest(skip);
+      if (blocker && blocker !== root && root.contains(blocker)) continue;
+      const len = sourceText(p).length;
+      if (len >= 80) return p;
+      if (!fallback && len >= 25) fallback = p;
+    }
+    return fallback;
+  }
+  /** First visible child, skipping leading title blocks (so the summary goes below the h1, not above it). */
+  function firstContentChild(container: Element, h1: Element | null): Element | null {
+    let leading = true;
+    for (const c of Array.from(container.children)) {
+      if (isGenerated(c) || !isVisible(c)) continue;
+      if (leading && ((h1 && c.contains(h1)) || /^(HEADER|HGROUP)$/.test(c.tagName))) continue;
+      leading = false;
+      return c;
+    }
+    return null;
+  }
+  interface Placement { parent: Element; before: Element | null; label: string }
+  function summaryPlacements(anchor: Element | null): Placement[] {
+    const out: Placement[] = [];
+    const add = (parent: Element | null, before: Element | null, label: string) => {
+      if (parent && !out.some((c) => c.parent === parent && c.before === before)) out.push({ parent, before, label });
+    };
+    if (anchor) add(anchor.parentElement, anchor, "before the given anchor");
+    const main = mainContent();
+    const h1 = pageH1();
+    const p = firstSubstantialParagraph(main ?? document.body);
+    if (p && p.parentElement) {
+      const c = p.parentElement;
+      const titleFirst = !!h1 && c.contains(h1) && !!(h1.compareDocumentPosition(p) & Node.DOCUMENT_POSITION_FOLLOWING);
+      add(c, titleFirst ? p : firstContentChild(c, h1), "start of the article body");
+      add(c, p, "before the first paragraph");
+      let anc = c.parentElement;
+      for (let n = 0; anc && n < 2 && anc !== document.body && !(h1 && anc.contains(h1)); n++, anc = anc.parentElement) {
+        add(anc, firstContentChild(anc, h1), `start of ${shortDesc(anc)}`);
+        if (anc === main) break;
+      }
+    }
+    if (h1) {
+      // below the title row: climb out of flex rows (title + language button), then insert after that row
+      let row: Element = h1;
+      while (row.parentElement && row.parentElement !== document.body && rowLayout(row.parentElement) === "a flex row") row = row.parentElement;
+      add(row.parentElement, row.nextElementSibling, "below the page title");
+    }
+    if (main) add(main, firstContentChild(main, h1), "start of the main content");
+    return out.slice(0, 7);
+  }
+  function important(el: HTMLElement, decls: Record<string, string>) {
+    for (const [k, v] of Object.entries(decls)) el.style.setProperty(k, v, "important");
+  }
+  function buildSummary(stepId: string, heading: string, items: { kind: string; text: string }[], parent: Element): HTMLElement {
+    const dark = lum(effectiveBg(parent)) < 0.2;
+    const c = dark
+      ? { bg: "#1b2433", fg: "#eef2f7", accent: "#8ab4f8", muted: "#c3cad5" }
+      : { bg: "#eef3fb", fg: "#16202e", accent: "#1f4fa8", muted: "#3f4b5b" };
+    const box = document.createElement("aside");
+    box.setAttribute(GEN_ATTR, "summary");
+    box.setAttribute("data-wma-step", stepId);
+    box.setAttribute("role", "note");
+    box.setAttribute("aria-label", `${heading} (generated by the webpage agent)`);
+    important(box, {
+      display: "flow-root", "box-sizing": "border-box", width: "auto", "max-width": "100%", "min-width": "0", height: "auto",
+      float: "none", clear: "none", position: "static", transform: "none", margin: "8px 0 16px 0", padding: "12px 16px",
+      border: "0", "border-left": `4px solid ${c.accent}`, "border-radius": "6px", background: c.bg, color: c.fg,
+      "font-family": 'system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif', "font-size": "15px",
+      "font-weight": "400", "font-style": "normal", "line-height": "1.55", "text-align": "start", "letter-spacing": "normal",
+      "text-transform": "none", "white-space": "normal", "overflow-wrap": "break-word", visibility: "visible", opacity: "1",
+    });
+    const text = { color: c.fg, font: "inherit", "font-size": "15px", "line-height": "1.55", "text-align": "start", background: "transparent", border: "0" };
+    const h = document.createElement("div");
+    h.setAttribute("data-wma-part", "heading");
+    h.textContent = heading;
+    important(h, { ...text, display: "block", color: c.accent, "font-weight": "700", "font-size": "16px", margin: "0 0 6px 0", padding: "0" });
+    box.appendChild(h);
+    let list: HTMLElement | null = null;
+    for (const it of items) {
+      if (it.kind === "li") {
+        if (!list) {
+          list = document.createElement("ul");
+          important(list, { ...text, display: "block", margin: "0 0 8px 0", padding: "0 0 0 1.4em", "list-style": "disc outside" });
+          box.appendChild(list);
+        }
+        const li = document.createElement("li");
+        li.setAttribute("data-wma-part", "item");
+        li.textContent = it.text;
+        important(li, { ...text, display: "list-item", margin: "2px 0", padding: "0", "list-style": "disc outside" });
+        list.appendChild(li);
+      } else {
+        list = null;
+        const p = document.createElement("p");
+        p.setAttribute("data-wma-part", "item");
+        p.textContent = it.text;
+        important(p, { ...text, display: "block", margin: "0 0 8px 0", padding: "0" });
+        box.appendChild(p);
+      }
+    }
+    const note = document.createElement("div");
+    note.setAttribute("data-wma-part", "note");
+    note.textContent = "Generated by the webpage agent from this page's content. Not part of the original page.";
+    important(note, { ...text, display: "block", color: c.muted, "font-size": "12px", "line-height": "1.4", margin: "4px 0 0 0", padding: "0" });
+    box.appendChild(note);
+    return box;
+  }
+
   const COMPUTED_ALLOW = ["display", "visibility", "position", "color", "background-color", "font-size", "font-family", "font-weight", "line-height", "max-width", "margin", "padding", "text-align", "opacity", "z-index"];
+
+  // ---------- motion (reduce_motion) ----------
+  // Fixed code for photosensitive / vestibular users. Infinite animations are frozen in place, finite ones
+  // (fades, slide-ins) are jumped to their end state so content never stays half-faded, videos are paused,
+  // animated images are replaced by a still frame on an agent-owned <canvas> (the <img> is hidden, never
+  // blanked), SVG SMIL and <marquee> are stopped. Every effect is a journaled patch; undo restores exactly what
+  // was running. While the step is applied, content the page adds later is frozen by an agent-owned
+  // MutationObserver and document-level event listeners (event-driven, no polling).
+  const ANIMATED_IMG_RE = /^data:image\/(?:gif|webp|apng)[;,]|\.(?:gif|webp|apng)(?:[?#]|$)/i;
+  const ANIMATED_BG_RE = /url\(["']?(?:data:image\/(?:gif|webp|apng)[;,]|[^"')]*\.(?:gif|webp|apng)(?:[?#][^"')]*)?["']?\))/i;
+  const SMIL_SEL = "animate, animateTransform, animateMotion, animateColor, set";
+  const MEDIA_SEL = "img, video, svg, marquee";
+  const MOTION_ATTR = "data-wma-motion";
+  const MOTION_CAP = 1500; // items frozen per step (infinite-scroll pages)
+  const SIDES = ["top", "right", "bottom", "left"];
+  const FRAME_COPY = [
+    "display", "position", "top", "right", "bottom", "left", "z-index", "float", "clear", "vertical-align", "opacity", "transform",
+    "transform-origin", "filter", "clip-path", "box-shadow", "cursor", "grid-row-start", "grid-row-end", "grid-column-start",
+    "grid-column-end", "flex-grow", "flex-shrink", "flex-basis", "align-self", "justify-self", "order",
+    ...SIDES.flatMap((s) => [`margin-${s}`, `padding-${s}`, `border-${s}-width`, `border-${s}-style`, `border-${s}-color`]),
+    "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius",
+  ];
+  interface Frozen { canvas: HTMLCanvasElement; fit: string; pos: string; inset: number[]; dpr: number; srcKey: string; moves: number; release: () => void }
+  interface MotionCtx {
+    step: Step;
+    root: Element;
+    scoped: boolean;
+    frozen: number;
+    overCap: number;
+    paused: Animation[];
+    stats: { animationsPaused: number; animationsFinished: number; videosPaused: number; autoplayRemoved: number; imagesFrozen: number; svgsPaused: number; marqueesStopped: number };
+  }
+  const frozenImgs = new WeakMap<HTMLImageElement, Frozen>();
+  const canvasImg = new WeakMap<HTMLCanvasElement, HTMLImageElement>();
+  const handledVideos = new WeakSet<HTMLVideoElement>();
+  const stoppedMarquees = new WeakSet<Element>();
+
+  const animatedSrc = (img: HTMLImageElement) => ANIMATED_IMG_RE.test(img.currentSrc || img.src || "");
+  const pxv = (v: string) => (Number.isFinite(parseFloat(v)) ? parseFloat(v) : 0);
+  function animTarget(an: Animation): Element | null {
+    const ef = an.effect as KeyframeEffect | null;
+    return ef && "target" in ef ? (ef.target as Element | null) : null;
+  }
+  function animEnd(an: Animation): number {
+    const t = an.effect ? an.effect.getComputedTiming().endTime : undefined;
+    return t === undefined || t === null ? Infinity : Number(t);
+  }
+  function animInScope(ctx: { root: Element; scoped: boolean }, an: Animation): boolean {
+    if (!ctx.scoped) return true;
+    const t = animTarget(an);
+    return !!t && ctx.root.contains(t);
+  }
+  function animLabel(an: Animation): string {
+    const t = animTarget(an);
+    const a = an as Animation & { animationName?: string; transitionProperty?: string };
+    const what = a.animationName ? `CSS animation "${clean(a.animationName, 40)}"` : a.transitionProperty ? `CSS transition (${clean(a.transitionProperty, 30)})` : "script animation";
+    return `${what} on ${t ? shortDesc(t) : "?"}`;
+  }
+  /** Open shadow roots under root (bounded walk); closed ones are invisible to page scripts too. */
+  function shadowRootsUnder(root: Element): ShadowRoot[] {
+    const out: ShadowRoot[] = [];
+    walk(root, (el) => {
+      if (el.shadowRoot && out.length < 200) out.push(el.shadowRoot);
+    });
+    return out;
+  }
+
+  /** Finite animations jump to their end state (no half-faded content); infinite ones freeze in place. */
+  function settleAnimation(ctx: MotionCtx, an: Animation) {
+    if (Number.isFinite(animEnd(an))) {
+      if (an.playState === "finished") return;
+      try {
+        an.finish();
+        ctx.stats.animationsFinished++;
+      } catch {
+        /* zero playback rate etc.: leave it */
+      }
+      return;
+    }
+    if (an.playState === "running") {
+      an.pause();
+      ctx.paused.push(an);
+    }
+    if (an.playState === "paused") ctx.stats.animationsPaused++;
+  }
+
+  function drawFrame(fr: Frozen, src: CanvasImageSource, nw: number, nh: number): boolean {
+    const g = fr.canvas.getContext("2d");
+    if (!g || !nw || !nh) return false;
+    const [t, r, b, l] = fr.inset.map((v) => v * fr.dpr) as [number, number, number, number];
+    const dw = fr.canvas.width - l - r;
+    const dh = fr.canvas.height - t - b;
+    if (dw <= 0 || dh <= 0) return false;
+    let rw = dw;
+    let rh = dh;
+    if (fr.fit === "contain" || fr.fit === "scale-down" || fr.fit === "cover") {
+      const s = fr.fit === "cover" ? Math.max(dw / nw, dh / nh) : Math.min(dw / nw, dh / nh);
+      rw = nw * s;
+      rh = nh * s;
+      if (fr.fit === "scale-down" && nw * fr.dpr < rw) {
+        rw = nw * fr.dpr;
+        rh = nh * fr.dpr;
+      }
+    } else if (fr.fit === "none") {
+      rw = nw * fr.dpr;
+      rh = nh * fr.dpr;
+    }
+    const [ox, oy] = (fr.pos || "50% 50%").split(/\s+/);
+    const off = (v: string | undefined, free: number) => (!v ? free / 2 : v.endsWith("%") ? (free * parseFloat(v)) / 100 : pxv(v) * fr.dpr);
+    g.clearRect(0, 0, fr.canvas.width, fr.canvas.height);
+    g.save();
+    g.beginPath();
+    g.rect(l, t, dw, dh);
+    g.clip();
+    g.drawImage(src, l + off(ox, dw - rw), t + off(oy, dh - rh), rw, rh);
+    g.restore();
+    return true;
+  }
+
+  /** Replace a loaded animated <img> by a still frame on a same-size canvas; the img is hidden, not changed. */
+  function freezeImg(ctx: MotionCtx, img: HTMLImageElement) {
+    if (frozenImgs.has(img) || !animatedSrc(img) || !img.parentNode) return;
+    if (!img.complete || !img.naturalWidth) return; // the capture-phase load listener freezes it when it arrives
+    if (img.naturalWidth <= 1 && img.naturalHeight <= 1) return; // spacer pixel
+    const cs = getComputedStyle(img);
+    const w = img.offsetWidth;
+    const h = img.offsetHeight;
+    if (cs.display === "none" || !w || !h) return; // not rendered: nothing moves (re-checked on class/style changes)
+    if (ctx.frozen >= MOTION_CAP) {
+      ctx.overCap++;
+      return;
+    }
+    const canvas = document.createElement("canvas");
+    canvas.setAttribute(GEN_ATTR, "motion-frame");
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", clean(img.getAttribute("alt"), 300) || "image (animation paused)");
+    for (const p of FRAME_COPY) canvas.style.setProperty(p, cs.getPropertyValue(p));
+    canvas.style.setProperty("box-sizing", "border-box");
+    canvas.style.setProperty("width", `${w}px`);
+    canvas.style.setProperty("height", `${h}px`);
+    const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), 2);
+    canvas.width = Math.max(1, Math.round(w * dpr));
+    canvas.height = Math.max(1, Math.round(h * dpr));
+    const inset = SIDES.map((s) => pxv(cs.getPropertyValue(`border-${s}-width`)) + pxv(cs.getPropertyValue(`padding-${s}`)));
+    const prev = img.style.getPropertyValue("display");
+    const prevPrio = img.style.getPropertyPriority("display");
+    const hadStyle = img.hasAttribute("style");
+    const fr: Frozen = {
+      canvas, fit: cs.objectFit, pos: cs.objectPosition, inset, dpr, moves: 0,
+      srcKey: `${img.getAttribute("src")}|${img.getAttribute("srcset")}`,
+      release: () => {
+        canvas.remove();
+        if (frozenImgs.get(img) === fr) frozenImgs.delete(img);
+        if (prev) img.style.setProperty("display", prev, prevPrio);
+        else img.style.removeProperty("display");
+        if (!hadStyle && img.getAttribute("style") === "") img.removeAttribute("style");
+      },
+    };
+    try {
+      if (!drawFrame(fr, img, img.naturalWidth, img.naturalHeight)) return;
+    } catch {
+      return; // broken/undecodable image: leave it as it is
+    }
+    img.parentNode.insertBefore(canvas, img);
+    img.style.setProperty("display", "none", "important");
+    frozenImgs.set(img, fr);
+    canvasImg.set(canvas, img);
+    ctx.frozen++;
+    ctx.stats.imagesFrozen++;
+    ctx.step.patches.push({
+      kind: "custom",
+      label: "frozen image",
+      undo: () => {
+        fr.release();
+        return null;
+      },
+      intact: () => !img.isConnected || (canvas.isConnected && img.style.getPropertyValue("display") === "none"),
+    });
+  }
+
+  /** Keep a frozen image's still frame where the image is (the page may move, remove or re-source it). */
+  function syncFrozen(img: HTMLImageElement, ctx: MotionCtx) {
+    const fr = frozenImgs.get(img);
+    if (!fr) return;
+    if (!img.isConnected) {
+      fr.canvas.remove(); // image gone: drop its frame too (no orphaned stills)
+      return;
+    }
+    if (img.previousSibling !== fr.canvas && img.parentNode) {
+      if (++fr.moves > 5) {
+        fr.release(); // the page keeps removing our frame: stop fighting, show the original image
+        return;
+      }
+      img.parentNode.insertBefore(fr.canvas, img);
+    }
+    const key = `${img.getAttribute("src")}|${img.getAttribute("srcset")}`;
+    if (key !== fr.srcKey) {
+      fr.srcKey = key;
+      if (!img.srcset && !ANIMATED_IMG_RE.test(img.src)) {
+        fr.release(); // now a still image format: show the real image
+        return;
+      }
+      // hidden lazy images may never load; load the new source separately and draw its frame
+      const probe = new Image();
+      if (img.crossOrigin !== null) probe.crossOrigin = img.crossOrigin;
+      probe.referrerPolicy = img.referrerPolicy;
+      if (img.srcset) {
+        probe.sizes = img.sizes;
+        probe.srcset = img.srcset;
+      }
+      probe.src = img.src;
+      probe.addEventListener("load", () => {
+        if (frozenImgs.get(img) !== fr || ctx.step.status !== "applied") return;
+        try {
+          drawFrame(fr, probe, probe.naturalWidth, probe.naturalHeight);
+        } catch {
+          /* keep the previous frame */
+        }
+      }, { once: true });
+    }
+  }
+
+  function pauseVideo(ctx: MotionCtx, v: HTMLVideoElement) {
+    if (handledVideos.has(v)) {
+      if (!v.paused) v.pause();
+      return;
+    }
+    const hadAutoplay = v.hasAttribute("autoplay");
+    const wasPlaying = !v.paused && !v.ended;
+    if (!wasPlaying && !hadAutoplay) return; // the capture-phase play listener still stops it if a script starts it
+    const prevAutoplay = v.getAttribute("autoplay");
+    const wouldAutoplay = hadAutoplay && v.paused && !v.ended && v.readyState < 4;
+    if (hadAutoplay) {
+      v.removeAttribute("autoplay");
+      ctx.stats.autoplayRemoved++;
+    }
+    if (!v.paused) v.pause();
+    if (wasPlaying) ctx.stats.videosPaused++;
+    handledVideos.add(v);
+    ctx.step.patches.push({
+      kind: "custom",
+      label: "paused video",
+      undo: () => {
+        handledVideos.delete(v);
+        if (hadAutoplay && !v.hasAttribute("autoplay")) v.setAttribute("autoplay", prevAutoplay ?? "");
+        if ((wasPlaying || wouldAutoplay) && v.isConnected && v.paused) v.play()?.catch(() => {});
+        return null;
+      },
+      intact: () => !v.isConnected || v.paused,
+    });
+  }
+
+  function pauseSvg(ctx: MotionCtx, svg: SVGSVGElement) {
+    if (svg.ownerSVGElement || typeof svg.pauseAnimations !== "function" || svg.animationsPaused() || !svg.querySelector(SMIL_SEL)) return;
+    svg.pauseAnimations();
+    ctx.stats.svgsPaused++;
+    ctx.step.patches.push({
+      kind: "custom",
+      label: "paused SVG animation",
+      undo: () => {
+        if (svg.animationsPaused()) svg.unpauseAnimations();
+        return null;
+      },
+      intact: () => !svg.isConnected || svg.animationsPaused(),
+    });
+  }
+
+  function stopMarquee(ctx: MotionCtx, m: Element) {
+    const mq = m as Element & { stop?: () => void; start?: () => void };
+    if (stoppedMarquees.has(m) || typeof mq.stop !== "function") return;
+    mq.stop();
+    stoppedMarquees.add(m);
+    ctx.stats.marqueesStopped++;
+    ctx.step.patches.push({
+      kind: "custom",
+      label: "stopped marquee",
+      undo: () => {
+        stoppedMarquees.delete(m);
+        mq.start?.();
+        return null;
+      },
+      intact: () => true,
+    });
+  }
+
+  function handleMedia(ctx: MotionCtx, m: Element) {
+    if (isGenerated(m)) return;
+    const tag = m.tagName.toLowerCase();
+    if (tag === "img") {
+      if (frozenImgs.has(m as HTMLImageElement)) syncFrozen(m as HTMLImageElement, ctx);
+      else freezeImg(ctx, m as HTMLImageElement);
+    } else if (tag === "video") pauseVideo(ctx, m as HTMLVideoElement);
+    else if (tag === "svg") pauseSvg(ctx, m as SVGSVGElement);
+    else if (tag === "marquee") stopMarquee(ctx, m);
+  }
+  function scanMedia(ctx: MotionCtx, el: Element | ShadowRoot) {
+    if (el instanceof Element && el.matches(MEDIA_SEL)) handleMedia(ctx, el);
+    el.querySelectorAll(MEDIA_SEL).forEach((m) => handleMedia(ctx, m));
+  }
+
+  /** What reduce_motion cannot stop: other documents (iframes), script-drawn canvases, CSS background GIFs. */
+  function motionUnsupported(root: Element) {
+    const frames = Array.from(root.querySelectorAll("iframe, frame, object, embed")).filter(isVisible);
+    const canvases = Array.from(root.querySelectorAll("canvas")).filter((c) => !isGenerated(c) && isVisible(c));
+    const bg: Element[] = [];
+    walk(root, (el) => {
+      if (bg.length < 200 && ANIMATED_BG_RE.test(getComputedStyle(el).backgroundImage) && isVisible(el)) bg.push(el);
+    });
+    const host = (f: Element) => {
+      const u = f.getAttribute("src") || f.getAttribute("data") || "";
+      try {
+        return u ? new URL(u, location.href).hostname : "(no src)";
+      } catch {
+        return "(invalid src)";
+      }
+    };
+    return {
+      iframes: { count: frames.length, hosts: Array.from(new Set(frames.map(host))).slice(0, 5) },
+      canvases: { count: canvases.length, examples: canvases.slice(0, 3).map(shortDesc) },
+      backgroundImages: { count: bg.length, examples: bg.slice(0, 3).map(shortDesc) },
+    };
+  }
+
+  /** Deterministic motion counts for verification (scope = root). */
+  function motionCounts(root: Element) {
+    const scope = { root, scoped: root !== document.documentElement };
+    const all = [...document.getAnimations(), ...shadowRootsUnder(root).flatMap((s) => s.getAnimations())];
+    const running = all.filter((an) => {
+      if (an.playState !== "running" || !animInScope(scope, an)) return false;
+      const end = animEnd(an);
+      return !Number.isFinite(end) || end - Number(an.currentTime ?? 0) > 50; // ignore transitions about to end
+    });
+    const imgs = Array.from(root.querySelectorAll("img")).filter((i) => !isGenerated(i));
+    const videos = Array.from(root.querySelectorAll("video"));
+    const svgs = Array.from(root.querySelectorAll("svg")).filter((s) => !(s as SVGSVGElement).ownerSVGElement && s.querySelector(SMIL_SEL)) as SVGSVGElement[];
+    const unfrozen = imgs.filter((i) => !frozenImgs.has(i) && animatedSrc(i) && i.complete && i.naturalWidth > 0 && (i.naturalWidth > 1 || i.naturalHeight > 1) && isVisible(i));
+    let clip: Json = null;
+    if (scope.scoped) {
+      const r = root.getBoundingClientRect();
+      const x = Math.max(0, r.left), y = Math.max(0, r.top);
+      const w = Math.min(innerWidth, r.right) - x, h = Math.min(innerHeight, r.bottom) - y;
+      clip = w > 0 && h > 0 ? { x: Math.floor(x), y: Math.floor(y), width: Math.ceil(w), height: Math.ceil(h) } : null;
+    }
+    return {
+      runningAnimations: running.length,
+      runningSamples: running.slice(0, 5).map(animLabel),
+      playingVideos: videos.filter((v) => !v.paused && !v.ended).length,
+      pausedVideos: videos.filter((v) => v.paused).length,
+      unfrozenAnimatedImages: unfrozen.length,
+      unfrozenSamples: unfrozen.slice(0, 3).map(shortDesc),
+      frozenImages: imgs.filter((i) => frozenImgs.has(i)).length,
+      pendingAnimatedImages: imgs.filter((i) => animatedSrc(i) && !i.complete).length,
+      unpausedSvgs: svgs.filter((s) => typeof s.animationsPaused === "function" && !s.animationsPaused() && isVisible(s)).length,
+      cannotStop: motionUnsupported(root),
+      clip,
+      viewport: { width: innerWidth, height: innerHeight },
+    } as Json;
+  }
+
+  function reduceMotion(root: Element, txId: unknown) {
+    const scoped = root !== document.documentElement;
+    const step = newStep(txId, "reduce_motion");
+    const ctx: MotionCtx = {
+      step, root, scoped, frozen: 0, overCap: 0, paused: [],
+      stats: { animationsPaused: 0, animationsFinished: 0, videosPaused: 0, autoplayRemoved: 0, imagesFrozen: 0, svgsPaused: 0, marqueesStopped: 0 },
+    };
+    const live = () => step.status === "applied";
+    const inScope = (n: Node | null): n is Element => !!n && n.nodeType === 1 && n.isConnected && (!scoped || root.contains(n)) && !isGenerated(n as Element);
+    withMutation(() => {
+      const shadows = shadowRootsUnder(root);
+      // 1. animations running right now (read before our stylesheet pauses the CSS ones)
+      const running = [...document.getAnimations(), ...shadows.flatMap((s) => s.getAnimations())].filter((an) => an.playState === "running" && animInScope(ctx, an));
+      // 2. agent-owned stylesheet: freezes CSS animations (now and later), makes transitions and smooth scrolling instant
+      if (scoped) setAttr(step, root, MOTION_ATTR, step.id);
+      const s = scoped ? `[${MOTION_ATTR}="${step.id}"]` : "";
+      const targets = scoped ? [s, `${s}::before`, `${s}::after`, `${s} *`, `${s} *::before`, `${s} *::after`].join(", ") : "*, *::before, *::after";
+      const st = document.createElement("style");
+      st.setAttribute(GEN_ATTR, "motion");
+      // animation-delay 0: delayed (staggered) entrance animations must start so the animationstart listener can
+      // finish them; otherwise they would stay paused before their first frame (often invisible).
+      st.textContent = `${targets} { animation-play-state: paused !important; animation-delay: 0s !important; transition-duration: 1ms !important; transition-delay: 0s !important; scroll-behavior: auto !important; }`;
+      (document.head || document.documentElement).appendChild(st);
+      step.patches.push({ kind: "insert", node: st });
+      // 3. listeners + observer for content that appears or restarts later (removed on undo)
+      const onPlay = (e: Event) => {
+        const t = e.target as Element | null;
+        if (live() && inScope(t) && t.tagName === "VIDEO") (t as HTMLVideoElement).pause();
+      };
+      const onLoad = (e: Event) => {
+        const t = e.target as Element | null;
+        if (!live() || !inScope(t) || t.tagName !== "IMG") return;
+        const img = t as HTMLImageElement;
+        const fr = frozenImgs.get(img);
+        withMutation(() => {
+          if (fr) {
+            try {
+              drawFrame(fr, img, img.naturalWidth, img.naturalHeight);
+            } catch {
+              /* keep the previous frame */
+            }
+          } else freezeImg(ctx, img);
+        });
+      };
+      const onAnimStart = (e: Event) => {
+        const t = e.target as Element | null;
+        if (!live() || !inScope(t)) return;
+        const name = (e as AnimationEvent).animationName;
+        const pseudo = (e as AnimationEvent).pseudoElement || null;
+        for (const an of t.getAnimations({ subtree: true })) {
+          const ef = an.effect as KeyframeEffect | null;
+          if (animTarget(an) === t && (an as CSSAnimation).animationName === name && (ef?.pseudoElement ?? null) === pseudo) settleAnimation(ctx, an);
+        }
+      };
+      const mo = new MutationObserver((records) => {
+        if (!live()) return;
+        const roots = new Set<Element>();
+        const imgs = new Set<HTMLImageElement>();
+        const pins: { el: Element; old: string | null }[] = [];
+        for (const r of records) {
+          if (r.type === "attributes") {
+            if (!inScope(r.target)) continue;
+            if (r.attributeName === "placeholder") pins.push({ el: r.target as Element, old: r.oldValue });
+            else roots.add(r.target as Element);
+            continue;
+          }
+          r.addedNodes.forEach((n) => {
+            if (inScope(n)) roots.add(n as Element);
+          });
+          r.removedNodes.forEach((n) => {
+            if (n.nodeType !== 1) return;
+            const el = n as Element;
+            if (el.tagName === "CANVAS" && canvasImg.has(el as HTMLCanvasElement)) imgs.add(canvasImg.get(el as HTMLCanvasElement)!);
+            else if (el.tagName === "IMG") imgs.add(el as HTMLImageElement);
+            else el.querySelectorAll("img").forEach((i) => imgs.add(i));
+          });
+        }
+        withMutation(() => {
+          for (const img of imgs) syncFrozen(img, ctx);
+          for (const el of roots) if (el.isConnected) scanMedia(ctx, el);
+          for (const p of pins) pinPlaceholder(p.el, p.old);
+        });
+        mo.takeRecords(); // our own freezing
+      });
+      // Rotating / typewriter placeholders (a JS text ticker in search boxes): keep the text shown when the step
+      // was applied; undo shows the page's latest value.
+      const pinned = new Map<Element, { value: string | null; latest: string | null }>();
+      const pinPlaceholder = (el: Element, old: string | null) => {
+        let pin = pinned.get(el);
+        if (!pin) {
+          if (pinned.size >= 50) return;
+          pin = { value: old, latest: old };
+          pinned.set(el, pin);
+          step.patches.push({
+            kind: "custom",
+            label: "pinned placeholder",
+            undo: () => {
+              const p = pinned.get(el)!;
+              if (p.latest === null) el.removeAttribute("placeholder");
+              else el.setAttribute("placeholder", p.latest);
+              return null;
+            },
+            intact: () => true,
+          });
+        }
+        const now = el.getAttribute("placeholder");
+        if (agentPlaceholders.has(el) && agentPlaceholders.get(el) === now) pin.value = now; // an agent edit, not page motion
+        if (now === pin.value) return;
+        pin.latest = now;
+        if (pin.value === null) el.removeAttribute("placeholder");
+        else el.setAttribute("placeholder", pin.value);
+      };
+      document.addEventListener("play", onPlay, true);
+      document.addEventListener("load", onLoad, true);
+      document.addEventListener("animationstart", onAnimStart, true);
+      mo.observe(root, { subtree: true, childList: true, attributes: true, attributeOldValue: true, attributeFilter: ["src", "srcset", "class", "style", "hidden", "autoplay", "placeholder"] });
+      step.patches.push({
+        kind: "custom",
+        label: "motion watcher",
+        undo: () => {
+          mo.disconnect();
+          document.removeEventListener("play", onPlay, true);
+          document.removeEventListener("load", onLoad, true);
+          document.removeEventListener("animationstart", onAnimStart, true);
+          return null;
+        },
+        intact: () => st.isConnected,
+      });
+      step.patches.push({
+        kind: "custom",
+        label: "paused animations",
+        undo: () => {
+          for (const an of ctx.paused) if (an.playState === "paused") an.play();
+          return null;
+        },
+        intact: () => ctx.paused.every((an) => an.playState !== "running"),
+      });
+      // 4. settle what was running (CSS ones are now paused by the stylesheet; flush style first)
+      document.getAnimations();
+      for (const an of running) settleAnimation(ctx, an);
+      // 5. media in the document and in open shadow roots
+      scanMedia(ctx, root);
+      for (const sr of shadows) scanMedia(ctx, sr);
+    });
+    commit(step);
+    const imgs = Array.from(root.querySelectorAll("img"));
+    return {
+      stepId: step.id,
+      scope: scoped ? "element" : "page",
+      stopped: ctx.stats,
+      pendingImages: imgs.filter((i) => !frozenImgs.has(i) && animatedSrc(i) && !i.complete).length,
+      overCap: ctx.overCap,
+      cannotStop: motionUnsupported(root),
+      watching: "content added later is frozen too while this change is applied; undo restores everything",
+    } as Json;
+  }
+  // ---------- clipped-text measurement ----------
+  /** Visually hidden helper text (display/visibility hidden, sr-only 1px boxes, clip/clip-path) is not reading text. */
+  function helperHidden(from: Element, block: Element, cache: Map<Element, boolean>): boolean {
+    for (let c: Element | null = from; c; c = c.parentElement) {
+      let h = cache.get(c);
+      if (h === undefined) {
+        const he = c as HTMLElement;
+        const cs = getComputedStyle(c);
+        h = (typeof he.checkVisibility === "function" && !he.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) || cs.clipPath !== "none" || (!!cs.clip && cs.clip !== "auto");
+        if (!h && cs.overflowX !== "visible") {
+          const r = c.getBoundingClientRect();
+          h = r.width <= 2 || r.height <= 2;
+        }
+        cache.set(c, h);
+      }
+      if (h) return true;
+      if (c === block) return false;
+    }
+    return false;
+  }
+  /** Horizontal extent (viewport px) of the text a block owns: its text nodes not inside a nested text block. */
+  function textExtent(block: Element, cache: Map<Element, boolean>): { l: number; r: number } | null {
+    let l = Infinity, r = -Infinity, n = 0, seen = 0;
+    const range = document.createRange();
+    const tw = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    let node: Node | null;
+    while ((node = tw.nextNode()) && ++seen <= 400) {
+      const v = node.nodeValue;
+      if (!v || !v.trim()) continue;
+      const p = node.parentElement;
+      if (!p || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(p.tagName) || isGenerated(p)) continue;
+      if (p !== block && p.closest(TEXT_BLOCK_SEL) !== block) continue;
+      if (helperHidden(p, block, cache)) continue;
+      range.selectNodeContents(node);
+      for (const rc of Array.from(range.getClientRects())) {
+        if (rc.width < 1 || rc.height < 1) continue;
+        l = Math.min(l, rc.left);
+        r = Math.max(r, rc.right);
+        n++;
+      }
+    }
+    return n ? { l, r } : null;
+  }
+  /**
+   * For up to `cap` visible text blocks under root: is part of the block's text cut off by an ancestor that clips
+   * horizontally (overflow-x hidden/clip/auto/scroll) or by the viewport's left/right edge? Blocks whose text is
+   * entirely outside (carousel slides, off-canvas menus) count as offscreen, not clipped. Scrollable containers
+   * around tables and code are a normal pattern and are ignored for cells inside them.
+   */
+  function measureClipping(root: Element, known: Set<string>, cap: number) {
+    const cw = document.documentElement.clientWidth;
+    const sx = window.scrollX;
+    const boxes = new Map<Element, { l: number; r: number; scroll: boolean } | null>();
+    const hiddenCache = new Map<Element, boolean>();
+    const boxOf = (el: Element) => {
+      if (boxes.has(el)) return boxes.get(el)!;
+      let v: { l: number; r: number; scroll: boolean } | null = null;
+      const ox = getComputedStyle(el).overflowX;
+      if (ox !== "visible") {
+        const rc = el.getBoundingClientRect();
+        const he = el as HTMLElement;
+        const l = rc.left + (he.clientLeft || 0);
+        v = { l, r: l + (he.clientWidth || rc.width), scroll: ox === "auto" || ox === "scroll" };
+      }
+      boxes.set(el, v);
+      return v;
+    };
+    const candidates = root.matches(TEXT_BLOCK_SEL) ? [root, ...Array.from(root.querySelectorAll(TEXT_BLOCK_SEL))] : Array.from(root.querySelectorAll(TEXT_BLOCK_SEL));
+    const clippedRefs: string[] = [];
+    const details: Json[] = [];
+    let sampled = 0, scanned = 0, offscreen = 0, fresh = 0, truncated = false;
+    for (const b of candidates) {
+      if (sampled >= cap || ++scanned > 4000) {
+        truncated = true;
+        break;
+      }
+      if (isGenerated(b) || !isVisible(b)) continue;
+      const ext = textExtent(b, hiddenCache);
+      if (!ext) continue;
+      sampled++;
+      const tol = 2 + Math.max(0, parseFloat(getComputedStyle(b).letterSpacing) || 0);
+      let worst: { hidden: number; by: string } | null = null;
+      let fully = false;
+      const check = (L: number, R: number, by: string) => {
+        const hidden = Math.max(0, ext.r - R, L - ext.l);
+        if (hidden <= tol) return;
+        if (Math.min(ext.r, R) - Math.max(ext.l, L) <= tol) fully = true;
+        else if (!worst || hidden > worst.hidden) worst = { hidden, by };
+      };
+      check(-sx, cw - sx, "viewport edge");
+      const inTable = !!b.closest("table, pre");
+      for (let a: Element | null = b; a && a !== document.body && a !== document.documentElement; a = a.parentElement) {
+        const box = boxOf(a);
+        if (!box || (box.scroll && inTable)) continue;
+        check(box.l, box.r, shortDesc(a));
+      }
+      if (fully) offscreen++;
+      else if (worst) {
+        const ref = refFor(b)!;
+        clippedRefs.push(ref);
+        if (!known.has(ref)) {
+          fresh++;
+          const w = worst as { hidden: number; by: string };
+          if (details.length < 20) details.push({ ref, tag: b.tagName.toLowerCase(), text: visibleText(b, 60), hiddenPx: Math.round(w.hidden), by: w.by });
+        }
+      }
+    }
+    const de = document.documentElement;
+    return { scopeRef: refFor(root), sampled, truncated, clippedCount: clippedRefs.length, clippedRefs, newCount: fresh, newClipped: details, offscreen, docOverflowX: Math.max(0, de.scrollWidth - de.clientWidth) };
+  }
+  /** Nearest ancestor (self included, below `stop`) that clips horizontally, or null. */
+  function clipContainer(el: Element, stop: Element): Element | null {
+    for (let a: Element | null = el; a && a !== stop && a !== document.body; a = a.parentElement) {
+      if (getComputedStyle(a).overflowX !== "visible") return a;
+    }
+    return null;
+  }
+  /** Selectors of the readability stylesheet for one step: text blocks in the scope, minus page chrome and excluded blocks. */
+  function readSelectors(stepId: string) {
+    const scope = `[${SCOPE_ATTR}="${stepId}"]`;
+    const keep = `:not(${scope} :is(nav, aside, footer, form, button, [role=navigation], [role=complementary], [role=contentinfo]) *):not([${RX_ATTR}])`;
+    const BLOCKS = "p, li, dd, dt, blockquote, figcaption, td, th";
+    const PROSE = "p, li, dd, blockquote, figcaption";
+    const HEADS = ["h1", "h2", "h3", "h4", "h5", "h6"];
+    return { scope, keep, BLOCKS, PROSE, HEADS, styledSel: `${scope} :is(${BLOCKS}, ${HEADS.join(", ")})${keep}` };
+  }
+  const fontList = (s: string) =>
+    String(s)
+      .split(",")
+      .map((f) => f.trim().replace(/[^A-Za-z0-9 -]/g, ""))
+      .filter(Boolean)
+      .slice(0, 6)
+      .map((f) => (/^(serif|sans-serif|monospace|system-ui|cursive|ui-sans-serif|ui-serif)$/i.test(f) ? f.toLowerCase() : `"${f}"`))
+      .join(", ");
+  const bounded = (v: unknown, lo: number, hi: number, dflt: number) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt;
+  };
+  const median = (xs: number[]) => {
+    if (!xs.length) return null;
+    const s = xs.slice().sort((x, y) => x - y);
+    return s[Math.floor(s.length / 2)]!;
+  };
+
+  // ---------- translation (text segments) ----------
+  // Subtrees never sent for translation: code, form fields, non-HTML content, and embedded documents.
+  const NO_TRANSLATE_TAGS = new Set([
+    "script", "style", "noscript", "template", "textarea", "input", "select", "option", "optgroup", "datalist",
+    "code", "pre", "kbd", "samp", "var", "svg", "math", "iframe", "frame", "object", "embed", "canvas", "audio", "video",
+  ]);
+  const HAS_LETTER = /\p{L}/u;
+  function clampInt(v: unknown, lo: number, hi: number, def: number): number {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(lo, Math.min(hi, Math.floor(n))) : def;
+  }
+  function excludedFromTranslation(el: Element): boolean {
+    return (
+      NO_TRANSLATE_TAGS.has(el.localName) ||
+      (el.getAttribute("translate") || "").trim().toLowerCase() === "no" ||
+      el.classList.contains("notranslate") ||
+      (el as HTMLElement).isContentEditable === true
+    );
+  }
+  /** display:none / content-visibility:hidden (on el or an ancestor). display:contents has no box but its children render. */
+  function noBox(el: Element): boolean {
+    const he = el as HTMLElement;
+    if (typeof he.checkVisibility !== "function" || he.checkVisibility()) return false;
+    return getComputedStyle(el).display !== "contents";
+  }
+  /** Split normalized text into parts of at most `cap` chars, preferring sentence ends, then spaces. */
+  function splitParts(s: string, cap: number): string[] {
+    const out: string[] = [];
+    let rest = s;
+    while (rest.length > cap) {
+      const win = rest.slice(0, cap + 1);
+      let cut = -1;
+      const re = /[.!?;:]\s/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(win))) if (m.index + 1 <= cap) cut = m.index + 1;
+      if (cut < cap / 3) cut = win.lastIndexOf(" ");
+      if (cut <= 0) cut = cap;
+      out.push(rest.slice(0, cut).trim());
+      rest = rest.slice(cut).trim();
+    }
+    if (rest) out.push(rest);
+    return out;
+  }
+  function anchorsIn(root: Element): { el: Element; href: string | null }[] {
+    return Array.from(root.querySelectorAll("a[href]"))
+      .filter((a) => !isGenerated(a))
+      .slice(0, 5000)
+      .map((el) => ({ el, href: el.getAttribute("href") }));
+  }
+
+  // ---------- currency / measurement values (convert_units) ----------
+  // Text is read per block (inline elements join, so "<span>1 295</span><span>:-</span>" is one value).
+  // Each value belongs to the smallest element containing all of its text; that element gets one label.
+  const INLINE_TAGS = new Set(["A", "ABBR", "B", "BDI", "BDO", "BIG", "CITE", "CODE", "DATA", "DEL", "DFN", "EM", "FONT", "I", "INS", "KBD", "MARK", "NOBR", "Q", "S", "SAMP", "SMALL", "SPAN", "STRIKE", "STRONG", "SUB", "SUP", "TIME", "TT", "U", "VAR", "WBR"]);
+  const NO_LABEL_TAGS = /^(BODY|HTML|TABLE|THEAD|TBODY|TFOOT|TR|COLGROUP|UL|OL|DL|SELECT|OPTGROUP|OPTION|DATALIST|TEXTAREA|INPUT)$/;
+  const CONVERSION = "conversion";
+  function valueScan(root: Element, limit: number, only: Set<Element> | null) {
+    const nctx = numberContext(document.documentElement.getAttribute("lang"));
+    const shownCache = new Map<Element, boolean>();
+    // visible and not visually hidden (screen-reader-only text is 1px and clipped)
+    const shown = (el: Element) => {
+      let v = shownCache.get(el);
+      if (v === undefined) {
+        const r = el.getBoundingClientRect();
+        v = isVisible(el) && r.width > 2 && r.height > 2;
+        shownCache.set(el, v);
+      }
+      return v;
+    };
+    const boundaryCache = new Map<Element, boolean>();
+    const isBoundary = (el: Element) => {
+      let v = boundaryCache.get(el);
+      if (v === undefined) {
+        v = /^(BR|BUTTON|INPUT|SELECT|TEXTAREA|IMG|VIDEO|CANVAS|IFRAME)$/.test(el.tagName) || (!INLINE_TAGS.has(el.tagName) && !getComputedStyle(el).display.startsWith("inline"));
+        boundaryCache.set(el, v);
+      }
+      return v;
+    };
+    const blockOf = (el: Element) => {
+      let cur: Element | null = el;
+      while (cur && cur !== root && !isBoundary(cur)) cur = cur.parentElement;
+      return cur ?? root;
+    };
+    type Seg = { text: string; pieces: { node: Text; start: number }[] };
+    const owners = new Map<Element, string[]>();
+    let seg: Seg | null = null;
+    let segBlock: Element | null = null;
+    let lastParent: Element | null = null;
+    let truncated = false;
+    const flush = () => {
+      if (seg && seg.pieces.length) {
+        const s = seg;
+        for (const sp of scanValues(s.text, nctx)) {
+          const at = (pos: number) => {
+            let lo = 0, hi = s.pieces.length - 1;
+            while (lo < hi) {
+              const mid = (lo + hi + 1) >> 1;
+              if (s.pieces[mid]!.start <= pos) lo = mid;
+              else hi = mid - 1;
+            }
+            return lo;
+          };
+          let i = at(sp.start);
+          const pi = s.pieces[i]!;
+          if (sp.start >= pi.start + (pi.node.nodeValue || "").length && i < s.pieces.length - 1) i++; // started on a virtual separator
+          const a = s.pieces[i]!.node.parentElement;
+          const b = s.pieces[at(sp.end - 1)]!.node.parentElement;
+          if (!a || !b) continue;
+          const anc = new Set<Element>();
+          for (let x: Element | null = a; x; x = x.parentElement) anc.add(x);
+          let owner: Element | null = b;
+          while (owner && !anc.has(owner)) owner = owner.parentElement;
+          if (!owner) continue;
+          const list = owners.get(owner) ?? [];
+          if (list.length < 12) list.push(s.text.slice(sp.start, sp.end));
+          owners.set(owner, list);
+        }
+      }
+      seg = null;
+      segBlock = null;
+      lastParent = null;
+    };
+    const tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(n) {
+        if (n.nodeType !== 1) return NodeFilter.FILTER_ACCEPT;
+        const el = n as Element;
+        if (el.hasAttribute(GEN_ATTR) || el.namespaceURI !== "http://www.w3.org/1999/xhtml" || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|SELECT|TEXTAREA|DATALIST)$/.test(el.tagName)) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    let visited = 0;
+    let n: Node | null;
+    while ((n = tw.nextNode())) {
+      if (++visited > 60000) {
+        truncated = true;
+        break;
+      }
+      if (n.nodeType === 1) {
+        if (isBoundary(n as Element)) flush();
+        continue;
+      }
+      const t = n as Text;
+      const p = t.parentElement;
+      const v = (t.nodeValue || "").replace(/[\t\n\r\f]/g, " ");
+      if (!p || !v || !shown(p)) continue;
+      const block = blockOf(p);
+      if (seg && block !== segBlock) flush();
+      if (!seg) {
+        seg = { text: "", pieces: [] };
+        segBlock = block;
+      } else if (p !== lastParent) {
+        // between different elements: keep words and numbers apart ("Pris" + "1 295"), never join digit runs
+        const x = seg.text.slice(-1), y = v[0]!;
+        if (/\p{N}/u.test(x) && /\p{N}/u.test(y)) seg.text += VALUE_BREAK;
+        else if ((/\p{L}/u.test(x) && /[\p{L}\p{N}]/u.test(y)) || (/\p{N}/u.test(x) && /\p{L}/u.test(y))) seg.text += " ";
+      }
+      seg.pieces.push({ node: t, start: seg.text.length });
+      seg.text += v;
+      lastParent = p;
+      if (seg.text.length > 5000) flush();
+    }
+    flush();
+    // conversion labels already on the page, by the ref they belong to
+    const existing = new Map<string, { text: string; stepId: string; placed: boolean }[]>();
+    document.querySelectorAll(`[${GEN_ATTR}=${CONVERSION}]`).forEach((s) => {
+      const forRef = s.getAttribute("data-wma-for") || "";
+      const target = refs.get(forRef);
+      const placed = !!target && (s.previousSibling === target || s.parentElement === target);
+      existing.set(forRef, [...(existing.get(forRef) ?? []), { text: s.textContent || "", stepId: s.getAttribute("data-wma-step") || "", placed }]);
+    });
+    const candidates: Json[] = [];
+    let total = 0;
+    for (const [el, matches] of owners) {
+      if (NO_LABEL_TAGS.test(el.tagName) || !shown(el)) continue;
+      if (only && !only.has(el)) continue;
+      total++;
+      if (candidates.length >= limit) {
+        truncated = true;
+        continue;
+      }
+      const ref = refFor(el);
+      if (!ref) continue;
+      // the element's visible text (screen-reader-only and hidden text left out)
+      let text = "";
+      for (const tn of textNodesUnder(el)) if (tn.parentElement && !isGenerated(tn.parentElement) && shown(tn.parentElement)) text += tn.nodeValue || "";
+      const labels = existing.get(ref) ?? [];
+      candidates.push({ ref, text: clean(text, 300), matches, fp: fingerprint(el), converted: labels.length > 0, labels });
+    }
+    return { candidates, total, truncated };
+  }
 
   // ---------- tools ----------
   // ---------- ad / popup blocking ----------
@@ -991,19 +2178,143 @@ function install(key: string): boolean {
       return { stepId: step.id, styled: els.length, rejected: unapplied, contrastAfter: els.slice(0, 5).map((el) => Math.round(contrast(el) * 100) / 100) };
     },
 
+    readability: (a) => {
+      // One generated stylesheet scoped to the root by a journaled attribute. Rules target text blocks only;
+      // layout containers keep their widths, margins and positions. Line length is capped on the paragraphs.
+      let root: Element = a.ref ? resolve(a.ref) : mainContent() || document.body;
+      if (root === document.documentElement) root = document.body;
+      const fam = fontList(String(a.fontFamily || "")) || "sans-serif";
+      const requested = bounded(a.fontSize, 12, 40, 18);
+      const lh = bounded(a.lineHeight, 1, 3, 1.6);
+      const ls = bounded(a.letterSpacing, 0, 0.3, 0);
+      const ws = bounded(a.wordSpacing, 0, 0.6, 0);
+      const mll = a.maxLineLength == null ? null : Math.round(bounded(a.maxLineLength, 30, 120, 70));
+      const colors = Object.prototype.hasOwnProperty.call(READ_COLORS, String(a.colors)) ? READ_COLORS[String(a.colors)]! : null;
+      const step = newStep(a.txId, "readability");
+      const { scope, keep, BLOCKS, PROSE, HEADS, styledSel } = readSelectors(step.id);
+      const sizeOf = (sel: string) =>
+        median(
+          Array.from(document.querySelectorAll(sel))
+            .filter((el) => !isGenerated(el) && isVisible(el))
+            .slice(0, 60)
+            .map((el) => parseFloat(getComputedStyle(el).fontSize))
+            .filter((n) => Number.isFinite(n) && n > 0),
+        );
+      let bodyPx = requested;
+      const headingSizes: Record<string, number> = {};
+      let styled = 0;
+      withMutation(() => {
+        setAttr(step, root, SCOPE_ATTR, step.id);
+        // Sizes before the change: preset sizes never shrink text, and headings scale with the body text.
+        const curBody = sizeOf(`${scope} p${keep}`) ?? sizeOf(`${scope} :is(${BLOCKS})${keep}`);
+        if (a.growOnly === true && curBody && curBody > bodyPx) bodyPx = Math.round(curBody * 2) / 2;
+        const scale = curBody ? bodyPx / curBody : 1;
+        if (scale > 1.01) {
+          for (const h of HEADS) {
+            const c = sizeOf(`${scope} ${h}${keep}`);
+            if (c) headingSizes[h] = Math.round(Math.min(72, c * scale));
+          }
+        }
+        const rules = [
+          `${scope} :is(${BLOCKS})${keep} { font-family: ${fam} !important; font-size: ${bodyPx}px !important; line-height: ${lh} !important; letter-spacing: ${ls}em !important; word-spacing: ${ws}em !important; overflow-wrap: break-word !important; }`,
+          `${scope} :is(${PROSE})${keep} { text-align: start !important;${mll ? ` max-width: ${mll}ch !important;` : ""} }`,
+          `${scope} :is(${HEADS.join(", ")})${keep} { font-family: ${fam} !important; line-height: 1.3 !important; letter-spacing: ${ls}em !important; word-spacing: ${ws}em !important; overflow-wrap: break-word !important; }`,
+          ...Object.entries(headingSizes).map(([h, px]) => `${scope} ${h}${keep} { font-size: ${px}px !important; }`),
+          `${scope} :is(${BLOCKS}, ${HEADS.join(", ")})${keep} :is(a, span, em, strong, b, i, u, mark, abbr, cite, q, small, time, sup, sub, font) { font-family: inherit !important; letter-spacing: inherit !important; word-spacing: inherit !important; }`,
+        ];
+        if (colors) {
+          const chrome = "nav, aside, footer, form, [role=navigation], [role=complementary], [role=contentinfo]";
+          rules.push(
+            // root and the containers holding the text get the same background (color only, no geometry), so
+            // the reading area is one even surface instead of stripes behind each paragraph
+            `${scope}, ${scope} :is(div, section, article, main, header, figure, ul, ol, dl, table, tbody, thead, tr):not(${chrome}):not(${scope} :is(${chrome}) *):has(p, li, dd, blockquote, figcaption, h1, h2, h3, h4, h5, h6) { background-color: ${colors.bg} !important; }`,
+            // the block's own background too, so text in a differently coloured widget keeps its contrast
+            `${scope} :is(${BLOCKS}, ${HEADS.join(", ")})${keep} { color: ${colors.text} !important; background-color: ${colors.bg} !important; }`,
+            `${scope} :is(${BLOCKS}, ${HEADS.join(", ")})${keep} :is(span, em, strong, b, i, u, abbr, cite, q, small, time, font) { color: inherit !important; }`,
+            `${scope} :is(${BLOCKS}, ${HEADS.join(", ")})${keep} a { color: ${colors.link} !important; text-decoration: underline !important; }`,
+          );
+        }
+        styled = document.querySelectorAll(styledSel).length;
+        if (!styled) return;
+        const st = document.createElement("style");
+        st.setAttribute(GEN_ATTR, "readability");
+        st.setAttribute("data-wma-step", step.id);
+        st.textContent = rules.join("\n");
+        (document.head || document.documentElement).appendChild(st);
+        step.patches.push({ kind: "insert", node: st });
+      });
+      if (!styled) {
+        withMutation(() => undoStep(step));
+        throw new ToolError("nothing_to_style", "No paragraphs, list items, table cells or headings inside that element; pass a larger ref or omit ref for the main content");
+      }
+      commit(step);
+      const pick = (sel: string, minLen: number) => Array.from(document.querySelectorAll(sel)).filter((el) => isVisible(el) && sourceText(el).length >= minLen).slice(0, 4);
+      let samples = pick(`${scope} p${keep}`, 40);
+      if (!samples.length) samples = pick(`${scope} :is(${BLOCKS})${keep}`, 1);
+      return {
+        stepId: step.id,
+        scopeRef: refFor(root),
+        scope: shortDesc(root),
+        styledBlocks: styled,
+        sampleRefs: samples.map((el) => refFor(el)),
+        applied: { fontFamily: fam, fontSize: bodyPx, lineHeight: lh, letterSpacing: ls, wordSpacing: ws, maxLineLength: mll, colors: colors ? String(a.colors) : "keep", textColor: colors ? colors.text : null, headingSizes },
+      };
+    },
+
+    readability_exclude: (a) => {
+      // Repair pass called by the server when bigger text would be cut off: leave those blocks (or the whole
+      // narrow widget that clips them) unchanged. The patches join the readability step, so undo stays exact.
+      const step = steps.find((s) => s.id === a.stepId);
+      if (!step || step.tool !== "readability" || step.status !== "applied") throw new ToolError("unknown_step", "readability step not found");
+      const scopePatch = step.patches.find((p) => p.kind === "attr" && p.name === SCOPE_ATTR) as { el: Element } | undefined;
+      if (!scopePatch || !scopePatch.el.isConnected) throw new ToolError("stale_ref", "readability scope is gone");
+      const root = scopePatch.el;
+      const rootLen = Math.max(1, sourceText(root).length);
+      const targets = new Set<Element>();
+      for (const ref of (a.refs as string[]).slice(0, 300)) {
+        let el: Element;
+        try {
+          el = resolve(ref);
+        } catch {
+          continue;
+        }
+        if (!root.contains(el)) continue;
+        targets.add(el);
+        const box = clipContainer(el, root);
+        if (box && sourceText(box).length < 0.5 * rootLen) for (const x of Array.from(box.querySelectorAll(TEXT_BLOCK_SEL)).slice(0, 200)) targets.add(x);
+      }
+      let excluded = 0;
+      withMutation(() => {
+        for (const el of targets) {
+          if (el.hasAttribute(RX_ATTR)) continue;
+          setAttr(step, el, RX_ATTR, "1");
+          excluded++;
+        }
+      });
+      return { excluded, refs: Array.from(targets).slice(0, 300).map((el) => refFor(el)), styledBlocks: document.querySelectorAll(readSelectors(step.id).styledSel).length };
+    },
+
     add_labels: (a) => {
       const items = (a.items as { ref: string; text: string }[]).map((x) => ({ el: resolve(x.ref), text: String(x.text).slice(0, 1000) }));
       const step = newStep(a.txId, "add_labels");
       withMutation(() => {
         for (const { el, text } of items) {
+          // A new unit-price comparison replaces earlier computed unit-price labels on the same item (e.g. per oz,
+          // then "per 100g instead"), journaled so undo brings the old ones back.
+          if (a.nearPrice === true) el.querySelectorAll(`[${GEN_ATTR}=label][data-wma-kind=unit-price]`).forEach((old) => removeNode(step, old));
           const span = document.createElement("span");
           span.setAttribute(GEN_ATTR, "label");
+          if (a.nearPrice === true) span.setAttribute("data-wma-kind", "unit-price");
           span.setAttribute("data-wma-step", step.id);
           span.textContent = text;
           span.setAttribute("title", "Added by webpage agent (computed, not from the site)");
           span.style.cssText = "display:inline-block;margin:4px 0;padding:2px 6px;border-radius:4px;background:#1f3a8a;color:#fff;font:600 12px/1.4 system-ui,sans-serif;";
           const tag = el.tagName;
-          if (tag === "TR") {
+          // Computed unit prices go right after the live price (block-level line), not at the end of a tall card.
+          const priceEl = a.nearPrice === true && tag !== "TR" ? extractPrice(el).el : undefined;
+          const priceLine = priceEl && priceEl !== el && el.contains(priceEl) ? closestBlock(priceEl, el) : null;
+          if (priceLine) insert(step, span, priceLine, priceLine === el ? "beforeend" : "afterend");
+          else if (tag === "TR") {
             const cell = el.lastElementChild || el;
             insert(step, span, cell, "beforeend");
           } else if (/^(IMG|BR|HR|TABLE|TBODY|THEAD|UL|OL|DL)$/.test(tag)) insert(step, span, el, "afterend");
@@ -1100,6 +2411,49 @@ function install(key: string): boolean {
       });
       commit(step);
       return { stepId: step.id, tableRef, rows: rows.length };
+    },
+
+    find_unit_values: (a) => {
+      // Read-only: elements holding a currency amount or measurement, with the matched value texts.
+      const root = a.ref ? resolve(a.ref) : document.body;
+      let only: Set<Element> | null = null;
+      const missing: string[] = [];
+      if (Array.isArray(a.refs)) {
+        only = new Set();
+        for (const r of (a.refs as unknown[]).slice(0, 300)) {
+          try {
+            only.add(resolve(r));
+          } catch {
+            missing.push(String(r).slice(0, 40));
+          }
+        }
+      }
+      const res = valueScan(root, Math.max(1, Math.min(Number(a.limit) || 300, 300)), only);
+      return {
+        page: { lang: clean(document.documentElement.getAttribute("lang"), 20) || null, hostname: location.hostname, path: location.pathname.slice(0, 200) },
+        ...res,
+        missing,
+      } as Json;
+    },
+
+    insert_conversions: (a) => {
+      // One agent-marked span per value element, right after it (inline) or as its last child (block).
+      const items = (a.items as { ref: string; text: string; title?: string }[]).slice(0, 300).map((x) => ({ el: resolve(x.ref), ref: String(x.ref), text: String(x.text).slice(0, 400), title: String(x.title ?? "").slice(0, 400) }));
+      const step = newStep(a.txId, "convert_units");
+      withMutation(() => {
+        for (const it of items) {
+          const span = document.createElement("span");
+          span.setAttribute(GEN_ATTR, CONVERSION);
+          span.setAttribute("data-wma-step", step.id);
+          span.setAttribute("data-wma-for", it.ref);
+          span.textContent = it.text;
+          if (it.title) span.setAttribute("title", it.title);
+          span.style.cssText = "display:inline-block;margin:0 4px 0 6px;padding:0 5px;border-radius:4px;background:#e8eefc;color:#1f3a8a;font:600 12px/1.6 system-ui,sans-serif;letter-spacing:normal;text-transform:none;text-decoration:none;white-space:normal;max-width:100%;box-sizing:border-box;vertical-align:middle;";
+          insert(step, span, it.el, getComputedStyle(it.el).display.startsWith("inline") ? "afterend" : "beforeend");
+        }
+      });
+      commit(step);
+      return { stepId: step.id, inserted: items.length };
     },
 
     filter_group: (a) => {
@@ -1214,6 +2568,59 @@ function install(key: string): boolean {
       });
       commit(step);
       return { stepId: step.id, insertedRefs: nodes.filter((n) => n.nodeType === 1).slice(0, 30).map((n) => refFor(n as Element)) };
+    },
+
+    add_summary: (a) => {
+      // Text only: items are rendered with textContent; the model never supplies HTML or CSS here.
+      const heading = clean(String(a.heading ?? ""), 60) || "Summary";
+      const items = (Array.isArray(a.items) ? (a.items as { kind?: unknown; text?: unknown }[]) : [])
+        .slice(0, 30)
+        .map((x) => ({ kind: x && x.kind === "li" ? "li" : "p", text: clean(String((x && x.text) ?? ""), 1500) }))
+        .filter((x) => x.text);
+      if (!items.length) throw new ToolError("invalid_args", "summary text is empty");
+      const anchor = a.anchorRef ? resolve(a.anchorRef) : null;
+      if (anchor && isGenerated(anchor)) throw new ToolError("invalid_args", "anchorRef is agent-generated content");
+      const step = newStep(a.txId, "add_summary");
+      const rejected: { placement: string; reason: string }[] = [];
+      let chosen: { place: Placement; box: HTMLElement; before: LayoutMetrics; after: LayoutMetrics } | null = null;
+      for (const place of summaryPlacements(anchor)) {
+        const why = unsuitableParent(place.parent);
+        if (why) {
+          rejected.push({ placement: place.label, reason: why });
+          continue;
+        }
+        const before = layoutMetrics(place.parent, null);
+        const box = buildSummary(step.id, heading, items, place.parent);
+        withMutation(() => place.parent.insertBefore(box, place.before && place.before.parentNode === place.parent ? place.before : null));
+        const after = layoutMetrics(place.parent, box);
+        const problems = layoutProblems(before, after);
+        if (problems.length) {
+          // layout guard: take it out again and try the next placement
+          withMutation(() => box.remove());
+          rejected.push({ placement: place.label, reason: problems.join("; ") });
+          continue;
+        }
+        step.patches.push({ kind: "insert", node: box });
+        chosen = { place, box, before, after };
+        break;
+      }
+      if (!chosen) {
+        const why = rejected.map((r) => `${r.placement}: ${r.reason}`).join(" | ") || "no candidate placement found";
+        throw new ToolError("layout_rejected", `No placement kept the page layout intact, so nothing was added (${why}). Pass anchorRef = an element inside the article body (e.g. its first paragraph).`.slice(0, 480));
+      }
+      commit(step);
+      const summaryRef = `e_${generation}_${++refCounter}`;
+      refs.set(summaryRef, chosen.box);
+      elToRef.set(chosen.box, summaryRef);
+      const b = chosen.place.before;
+      return {
+        stepId: step.id,
+        summaryRef,
+        placement: { label: chosen.place.label, container: shortDesc(chosen.place.parent), before: b ? shortDesc(b) : null },
+        rejected,
+        layoutBefore: chosen.before as unknown as Json,
+        layoutAfter: chosen.after as unknown as Json,
+      };
     },
 
     remove_elements: (a) => {
@@ -1347,6 +2754,8 @@ function install(key: string): boolean {
       return { stepId: step.id, rules: st.sheet ? st.sheet.cssRules.length : null };
     },
 
+    reduce_motion: (a) => reduceMotion(a.ref ? resolve(a.ref) : document.documentElement, a.txId),
+
     read_text: (a) => {
       const el = a.ref ? resolve(a.ref) : document.body;
       const raw = typeof (el as HTMLElement).innerText === "string" ? (el as HTMLElement).innerText : el.textContent || "";
@@ -1355,6 +2764,164 @@ function install(key: string): boolean {
       const limit = Math.max(100, Math.min(Number(a.limit) || 8000, 30000));
       const part = text.slice(offset, offset + limit);
       return { text: part, offset, total: text.length, nextOffset: offset + part.length < text.length ? offset + part.length : null };
+    },
+
+    collect_text_segments: (a) => {
+      // Visible text nodes (main frame) in scope, for translate_page. Read-only: remembers the nodes in the
+      // closure so apply_text_segments can write by segment id; the page never sees ids or node handles.
+      const root = a.ref ? resolve(a.ref) : document.body;
+      if (root.closest(`[${GEN_ATTR}]`)) throw new ToolError("invalid_args", "That element is agent-generated content");
+      // A page-wide opt-out on <html>/<body> targets automatic browser translation, not an explicit user request;
+      // markers on elements inside the page (brand names, code samples) are always respected.
+      const marker = root.closest('[translate="no" i], .notranslate');
+      if ((marker && marker !== document.body && marker !== document.documentElement) || NO_TRANSLATE_TAGS.has(root.localName) || (root as HTMLElement).isContentEditable)
+        throw new ToolError("excluded", "That element is marked as not translatable (translate=no, notranslate, code or a form field)");
+      const maxSegments = clampInt(a.maxSegments, 1, 2000, 800);
+      const maxChars = clampInt(a.maxChars, 50, 2000, 1000);
+      const maxTotal = clampInt(a.maxTotalChars, 500, 300000, 60000);
+      const maxNodeChars = maxChars * 8;
+      const to = String(a.to ?? "").slice(0, 40);
+      const skipped = { excludedSubtrees: 0, hiddenSubtrees: 0, hiddenText: 0, generatedSubtrees: 0, noLetters: 0, tooLongNodes: 0, alreadyTranslated: 0 };
+      let iframes = 0, shadowRoots = 0;
+      const col: TextCollection = { id: `tc_${generation}_${++collectionCounter}`, root, nodes: [], values: [], parts: [], lead: [], trail: [], anchors: anchorsIn(root) };
+      const segments: Json[] = [];
+      let segCount = 0, total = 0, notCollected = 0, walkTruncated = false, visited = 0;
+      const visibility = new Map<Element, boolean>();
+      const textHidden = (p: Element) => {
+        let h = visibility.get(p);
+        if (h === undefined) visibility.set(p, (h = getComputedStyle(p).visibility !== "visible"));
+        return h;
+      };
+      const tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+        acceptNode(n: Node) {
+          if (n.nodeType === 3) return NodeFilter.FILTER_ACCEPT;
+          const el = n as Element;
+          if (el.shadowRoot) shadowRoots++;
+          if (el.localName === "iframe" || el.localName === "frame") iframes++;
+          let why: keyof typeof skipped | null = null;
+          if (el.hasAttribute(GEN_ATTR)) why = "generatedSubtrees";
+          else if (excludedFromTranslation(el)) why = "excludedSubtrees";
+          else if (noBox(el)) why = "hiddenSubtrees";
+          if (!why) return NodeFilter.FILTER_SKIP;
+          skipped[why]++;
+          return NodeFilter.FILTER_REJECT;
+        },
+      });
+      let n: Node | null;
+      while ((n = tw.nextNode())) {
+        if (++visited > 100000) {
+          walkTruncated = true;
+          break;
+        }
+        const t = n as Text;
+        const raw = t.nodeValue || "";
+        if (!HAS_LETTER.test(raw)) {
+          if (raw.trim()) skipped.noLetters++;
+          continue;
+        }
+        const p = t.parentElement;
+        if (p && textHidden(p)) {
+          skipped.hiddenText++;
+          continue;
+        }
+        const done = translatedNodes.get(t);
+        if (done && done.to === to && done.value === raw) {
+          skipped.alreadyTranslated++;
+          continue;
+        }
+        const lead = raw.match(/^\s*/)![0];
+        const trail = raw.slice(lead.length).match(/\s*$/)![0];
+        const core = raw.slice(lead.length, raw.length - trail.length).replace(/[ \t\n\r\f]+/g, " ");
+        if (core.length > maxNodeChars) {
+          skipped.tooLongNodes++;
+          continue;
+        }
+        const parts = splitParts(core, maxChars);
+        const letterParts = parts.filter((x) => HAS_LETTER.test(x));
+        const need = letterParts.reduce((s, x) => s + x.length, 0);
+        if (segCount + letterParts.length > maxSegments || total + need > maxTotal) {
+          notCollected++;
+          continue;
+        }
+        const idx = col.nodes.length;
+        col.nodes.push(t);
+        col.values.push(raw);
+        col.parts.push(parts);
+        col.lead.push(lead);
+        col.trail.push(trail);
+        parts.forEach((x, i) => {
+          // letterless parts of a split node stay as they are; they are listed so the server knows the whole node
+          if (HAS_LETTER.test(x)) segments.push({ id: `${idx}.${i}`, text: x });
+          else segments.push({ id: `${idx}.${i}`, text: x, fixed: true });
+        });
+        segCount += letterParts.length;
+        total += need;
+      }
+      latestCollection = col;
+      return {
+        collectionId: col.id,
+        scope: root === document.body ? "page" : shortDesc(root),
+        segments,
+        nodes: col.nodes.length,
+        chars: total,
+        skipped,
+        truncated: { textNodesNotCollected: notCollected, walkTruncated, limits: { maxSegments, maxChars, maxTotalChars: maxTotal } },
+        unsupported: { iframes, shadowRoots },
+        links: col.anchors.length,
+      } as Json;
+    },
+
+    apply_text_segments: (a) => {
+      const cid = String(a.collectionId ?? "");
+      if (!/^tc_[a-z0-9]+_\d+$/.test(cid)) throw new ToolError("invalid_args", "Malformed collectionId");
+      if (cid.split("_")[1] !== generation) throw new ToolError("stale_collection", "Collection belongs to an older document; collect again");
+      const col = latestCollection;
+      if (!col || col.id !== cid) throw new ToolError("stale_collection", "Collection is no longer current; collect again");
+      if (!col.root.isConnected) throw new ToolError("stale_collection", "Translated scope is no longer in the document");
+      const byNode = new Map<number, Map<number, string>>();
+      for (const it of ((a.items as { id: string; text: string }[]) || []).slice(0, 5000)) {
+        const m = /^(\d{1,6})\.(\d{1,3})$/.exec(String(it?.id ?? ""));
+        const idx = m ? Number(m[1]) : -1;
+        const part = m ? Number(m[2]) : -1;
+        if (!m || idx >= col.nodes.length || part >= col.parts[idx]!.length) throw new ToolError("invalid_args", `Unknown segment id ${String(it?.id).slice(0, 20)} for this collection`);
+        if (typeof it.text !== "string" || it.text.length > 20000) throw new ToolError("invalid_args", "Segment text must be a string of at most 20000 chars");
+        if (!byNode.has(idx)) byNode.set(idx, new Map());
+        byNode.get(idx)!.set(part, it.text);
+      }
+      const lang = typeof a.lang === "string" && /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8}){0,2}$/.test(a.lang) ? a.lang : null;
+      const langEl = col.root === document.body ? document.documentElement : col.root;
+      const step = newStep(a.txId, "translate_page");
+      const written: number[] = [];
+      const changedOnPage: number[] = [];
+      withMutation(() => {
+        for (const [idx, tr] of byNode) {
+          const node = col.nodes[idx]!;
+          if (!node.isConnected || node.nodeValue !== col.values[idx]) {
+            changedOnPage.push(idx);
+            continue;
+          }
+          const text = col.parts[idx]!.map((p, i) => tr.get(i) ?? p).join(" ");
+          setText(step, node, col.lead[idx] + text + col.trail[idx]);
+          translatedNodes.set(node, { value: node.nodeValue || "", to: String(a.to ?? "").slice(0, 40) });
+          written.push(idx);
+        }
+        if (lang && written.length && langEl.getAttribute("lang") !== lang) setAttr(step, langEl, "lang", lang);
+      });
+      // Nodes whose every lettered part came back unchanged (names, brands) count as done for a repeat call.
+      const same = new Map<number, Set<number>>();
+      for (const id of ((a.same as string[]) || []).slice(0, 5000)) {
+        const m = /^(\d{1,6})\.(\d{1,3})$/.exec(String(id));
+        if (!m || Number(m[1]) >= col.nodes.length) continue;
+        if (!same.has(Number(m[1]))) same.set(Number(m[1]), new Set());
+        same.get(Number(m[1]))!.add(Number(m[2]));
+      }
+      for (const [idx, parts] of same) {
+        const node = col.nodes[idx]!;
+        const lettered = col.parts[idx]!.map((p, i) => (HAS_LETTER.test(p) ? i : -1)).filter((i) => i >= 0);
+        if (!byNode.has(idx) && node.nodeValue === col.values[idx] && lettered.every((i) => parts.has(i))) translatedNodes.set(node, { value: col.values[idx]!, to: String(a.to ?? "").slice(0, 40) });
+      }
+      commit(step);
+      return { stepId: step.id, written, changedOnPage, lang: lang && written.length ? lang : null, langOn: langEl.localName };
     },
 
     tag_target: (a) => {
@@ -1405,14 +2972,55 @@ function install(key: string): boolean {
           } else if (q.type === "text") {
             const el = q.ref ? resolve(q.ref) : document.body;
             out.push({ ok: true, text: clean(sourceText(el), 20000) });
+          } else if (q.type === "segments") {
+            // current values of a translate_page collection's text nodes and link targets, for verification
+            const col = latestCollection;
+            if (!col || col.id !== q.collectionId) throw new ToolError("stale_collection", "Collection is no longer current");
+            const langEl = col.root === document.body ? document.documentElement : col.root;
+            const live = col.anchors.filter((x) => x.el.isConnected);
+            out.push({
+              ok: true,
+              values: col.nodes.map((t) => (t.isConnected ? t.nodeValue ?? "" : null)),
+              lang: langEl.getAttribute("lang"),
+              links: { checked: live.length, changed: live.filter((x) => x.el.getAttribute("href") !== x.href).length },
+            });
           } else if (q.type === "table") {
             const el = resolve(q.ref);
             const rows = Array.from(el.querySelectorAll("tbody tr")).map((tr) => Array.from(tr.children).map((td) => ({ text: td.textContent || "", href: td.querySelector("a")?.getAttribute("href") ?? null })));
             out.push({ ok: true, visible: isVisible(el), rows });
+          } else if (q.type === "summary") {
+            const el = resolve(q.ref);
+            out.push({
+              ok: true,
+              kind: el.getAttribute(GEN_ATTR),
+              visible: isVisible(el),
+              heading: el.querySelector("[data-wma-part=heading]")?.textContent ?? null,
+              items: Array.from(el.querySelectorAll("[data-wma-part=item]")).map((n) => ({ kind: n.tagName === "LI" ? "li" : "p", text: n.textContent || "" })),
+              note: el.querySelector("[data-wma-part=note]")?.textContent ?? null,
+            });
+          } else if (q.type === "layout") {
+            const el = resolve(q.ref);
+            out.push({ ok: true, metrics: el.parentElement ? (layoutMetrics(el.parentElement, el) as unknown as Json) : null });
           } else if (q.type === "page") {
             const main = mainContent();
             const navs = Array.from(document.querySelectorAll("nav, [role=navigation]"));
             out.push({ ok: true, mainVisible: main ? isVisible(main) : null, mainFp: main ? fingerprint(main) : null, navVisible: navs.map(isVisible), h1Visible: Array.from(document.querySelectorAll("h1")).map(isVisible), externalMutations, generation });
+          } else if (q.type === "motion") {
+            out.push({ ok: true, ...(motionCounts(q.ref ? resolve(q.ref) : document.documentElement) as Record<string, Json>) });
+          } else if (q.type === "at_point") {
+            // what is drawn at a viewport point (used to name regions that still change between screenshots)
+            const el = document.elementFromPoint(Number(q.x) || 0, Number(q.y) || 0);
+            if (!el) out.push({ ok: false, error: "nothing_there" });
+            else {
+              const img = el.tagName === "CANVAS" ? canvasImg.get(el as HTMLCanvasElement) : undefined;
+              const target = img ?? el;
+              const box = target.closest("iframe, canvas, video, img, svg, picture") ?? target;
+              out.push({ ok: true, frozenImageFrame: !!img, ref: refFor(box), tag: box.tagName.toLowerCase(), desc: shortDesc(box), text: visibleText(box, 60) });
+            }
+          } else if (q.type === "text_clipping") {
+            const root = q.ref ? resolve(q.ref) : mainContent() || document.body;
+            const known = new Set<string>(Array.isArray(q.known) ? (q.known as unknown[]).slice(0, 1000).map(String) : []);
+            out.push({ ok: true, ...measureClipping(root, known, Math.max(1, Math.min(Number(q.cap) || 300, 300))) });
           } else out.push({ ok: false, error: "unknown query" });
         } catch (e) {
           out.push({ ok: false, error: (e as ToolError).code || "error", message: String((e as Error).message).slice(0, 200) });
@@ -1434,6 +3042,15 @@ function install(key: string): boolean {
           if (p.kind === "attr" && !p.el.isConnected && !detachedByUs(p.el)) return { stepId: id, intact: false, reason: "element replaced by the page" };
           if (p.kind === "text" && !detachedByUs(p.node) && (!p.node.isConnected || p.node.nodeValue !== p.next)) return { stepId: id, intact: false, reason: "edited text replaced by the page" };
           if (p.kind === "children" && !p.el.isConnected && !detachedByUs(p.el)) return { stepId: id, intact: false, reason: "edited element replaced by the page" };
+          if (p.kind === "custom") {
+            let ok = false;
+            try {
+              ok = p.intact();
+            } catch {
+              ok = false;
+            }
+            if (!ok) return { stepId: id, intact: false, reason: `${p.label} no longer in effect (changed by the page)` };
+          }
           if (p.kind === "order") {
             const cur = Array.from(p.parent.childNodes);
             if (!p.parent.isConnected || cur.length !== p.next.length || cur.some((n, i) => n !== p.next[i])) return { stepId: id, intact: false, reason: "list re-rendered by the page" };

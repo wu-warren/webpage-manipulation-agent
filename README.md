@@ -156,6 +156,9 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | OKF: curated recipe retrieval, safe parser, linked bundle export (ZIP), single-recipe import, recipe reuse | Verified | `tests/unit/okf.test.ts`, smoke test |
 | UI: browser-style view (tab, back/forward/reload, address bar) with a 300px agent sidebar, showing the **live view** (streamed frames; clicks, scrolling and typing replayed in the page; screenshot fallback) | Merged 2026-12-04 from `agent-implementation` (UI) and `main` (live view, `2965985`). Input rules (blocked password/card fields, blocked form submits) were removed at the owner's request. | `app/page.tsx`, `lib/session/live.ts`, `tests/browser/live.test.ts` |
 | Text/DOM editing tools (`replace_text`, `set_text`, `set_html`, `insert_html`, `remove_elements`, `set_attributes`, `add_css`) with undo | Verified (local Chromium) | `tests/browser/runtime.test.ts` |
+| `add_summary` (generated summary box at the top of the article body, layout-guarded) | Verified (local Chromium, `fixtures/dev/wiki-a.html`) and live with Parley `gpt-5.6-luna` on en.wikipedia.org Coffee and MIT (2026-12-04): both `verified`, ~10 s, 3 tool calls | `tests/browser/summary.test.ts`; live runs in `knowledge/log.md` |
+| `reduce_motion` (photosensitive/vestibular: freeze animations, videos, GIFs, SVG, marquees; undoable) with `motion_stopped` verification (DOM counts + screenshots) | Verified on a fixture (local Chromium) and live with Parley on giphy.com (2026-12-04): 4 distinct frames in 2 s before, 1 after, GIFs still visible, run `verified` (2 runs) | `tests/browser/motion.test.ts`; live runs in `knowledge/log.md` |
+| `translate_page` (model-backed page translation; digit guard, verification, undo) | Verified on `fixtures/dev/german-news.html` with a fake translator; live with Parley `gpt-5.6-luna` on spiegel.de (2026-12-04): `verified` in 53 s, 813 segments translated in 2 calls, exact undo. Attributes (alt/title/placeholder), hidden content, iframes and shadow DOM are not translated. | `tests/browser/translate.test.ts`, `tests/unit/translate.test.ts` |
 | Browser-action tools (`click`, `type_text`, `press_key`, `scroll`, `navigate`, `go_back`, `go_forward`, `reload`, `wait`) and `run_script` | `click` + `insert_html` and `replace_text` verified live with Parley on Wikipedia (2026-12-04); others implemented, not individually tested | `scripts/debug-run.ts` |
 | **MIT Parley runtime model** | **Verified live** (2026-12-03): `https://parley.api.mit.edu/v1`, `gpt-5.4-mini`, OpenAI style, native tool calls. A real run on fixture A (unit prices + sort) ended `verified`. The Anthropic style returns 404 on Parley. | `scripts/parley-smoke.ts --probe`, `scripts/debug-run.ts` |
 | **Single-server mode** (`APP_MODE=server`: one always-on container with in-process Chromium; no Browserbase or Redis needed) | Verified locally (`next start` with server settings). The Docker image itself is not built yet (no Docker on the dev machine). | Curl smoke test; capacity and sweeper browser test |
@@ -299,12 +302,17 @@ Click a demo page card (or paste an address and press **Open**), then **Run**.
 | `npm run eval -- --case H03-rank-oz` | Run a single case |
 | `npx tsx evals/bench-load.ts --repeat 2 --label x` | Page-open timing on 8 real sites (needs network); eval output also reports model vs tool time |
 | `npx tsx evals/bench-multipart.ts --repeat 3 --label x` | Rounds, tool calls and time for 3 multi-part requests on fixtures (configured Parley model) |
+| `npm run update-fx` | Refreshes `lib/tools/fx-rates.ts` (exchange rates for `convert_units`) from the ECB daily euro reference rates XML. Commit the result; its date appears on every currency label. |
 
 Live Parley check (after filling `.env`): `npx tsx scripts/parley-smoke.ts`. It tests auth, a completion, a tool call and tool-result continuation. Add `--probe` to also try the other wire format and tool mode.
 
 Real-page probe (read-only tools plus one reversible style edit and undo): `npx tsx scripts/probe-real.ts https://en.wikipedia.org/wiki/Coffee`.
 
 Dev helpers: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices per oz" [--mock]` and `npx tsx scripts/debug-tools.ts heldout/shop-oz.html`.
+
+Real-site agent run (same recipe hints and limits as the app; prints the tool trace and saves before/after screenshots): `npx tsx scripts/run-real.ts "https://www.amazon.com/s?k=ground+coffee" "Show the price per ounce and sort best value first" --out /tmp/run [--scroll] [--motion]`.
+
+Unit-price cross-check against the retailer's own per-unit figures: `npx tsx scripts/crosscheck-unit-prices.ts "https://www.amazon.com/s?k=ground+coffee" oz`.
 
 ## Configuration (`.env`, server-only)
 
@@ -393,7 +401,9 @@ Key design decisions:
   - Free-text labels that look like prices or discounts are rejected.
 - **Verify, don't trust.**
   - Every mutating tool is followed by deterministic DOM assertions: hidden/visible, computed style, exact label text, text and link fingerprints unchanged, permutation, an independent re-extraction and recompute for `sorted_by_unit_price`, table cells equal to the dataset, and main content visible and unchanged.
+  - Layout guard: after `set_styles`, `add_css` and `readability`, `text_not_clipped` compares main-content text blocks with a snapshot taken just before the step. A step that newly cuts text off at an `overflow` container or the viewport edge is rolled back.
   - If any assertion fails, the step is rolled back and the model gets the error (at most 2 repairs).
+  - Exception: `reduce_motion` is never rolled back (restarting motion would hurt the user who asked to stop it). A failed motion check keeps the changes, marks the step unverified, returns `stillMoving`, and the run ends `partial`.
   - The run's final status comes from these outcomes, not from the model's opinion.
   - At the end of a run, `step_status` checks that changes still exist. This catches framework re-renders.
 - **Undo.** A journal records inline style value + priority, attributes, inserted nodes and original sibling order. Undo runs in reverse order with conflict detection. It never rebuilds `innerHTML`.
@@ -429,14 +439,19 @@ All routes check ownership via the signed cookie (404 for missing or foreign ses
 | `calculate_unit_prices` | Integer micro-unit prices. Mass→g, volume→ml, count. Multipacks. Rejects ranges, zero values, conflicting quantities, oz vs fl oz mismatches and mixed currencies. Sorts by unrounded value. |
 | `compare_unit_prices` | **Composite, preferred.** Extract → compute → labels (or comparison table) → optional best-value sort, in one verified call. There is no model round-trip between extraction and mutation, so pages that re-render have no window to invalidate refs. It also means fewer tool calls and less cost. |
 | `hide_elements` | `display:none` on any element. Reversible. |
-| `set_styles` | Any CSS property/value as inline style (`!important` by default). Reversible. |
+| `set_styles` | Any CSS property/value as inline style (`!important` by default). Reversible. Rolled back if it newly clips main-content text. |
+| `readability` | Presets `dyslexia`, `low_vision`, `plain` (each value can be overridden). One scoped `<style>` restyles text blocks only (font, size, line/letter/word spacing, line length capped on the paragraphs, optional colors); layout containers are not touched. Verified: computed styles on sample paragraphs, contrast when colors change, no newly clipped text. Blocks in narrow widgets that would be cut off are left unchanged and reported. Undo removes the style and scope attribute. |
 | `add_labels` | `{calcId}` for computed labels, or any free text. Created with `textContent`. |
 | `replace_text` | Find (literal; whitespace, quote and dash variants match) or regex → replace, across inline tags, page-wide or within a ref. Journaled per text node. |
+| `translate_page` | `{targetLanguage, ref?, sourceLanguage?}`: translate all visible text of the page (or a ref) in one call. Fixed runtime code collects visible text nodes of the main frame (skips script/style, code/pre, form fields, `translate="no"` / `.notranslate` elements (a page-wide marker on `<html>`/`<body>` is ignored because the user asked explicitly), contenteditable, hidden and agent-generated nodes; ≤ 800 segments, ≤ 1000 chars each, ≤ 60k chars per call). The run's model translates them in keyed-JSON batches (≤ 50 segments / 3k chars, 5 in parallel; tool-less sub-calls whose tokens count toward the run). A segment keeps its original text if its translation changes any digit, is over 3× longer, or its batch reply was unusable or misaligned (retried once). Applied as journaled text patches plus `lang`, verified (each node holds its planned text, link targets unchanged) and undoable. Stops before the run deadline and applies what finished; a repeat call skips text already translated. |
 | `set_text` / `set_html` | Replace an element's children with text / parsed HTML (scripts inside don't run). Reversible. |
 | `insert_html` | Insert HTML before/after/prepend/append an anchor; returns refs of the new elements. Reversible. |
+| `add_summary` | `{text, heading?, anchorRef?}`. Plain text only (one paragraph per line, `- ` lines become bullets), rendered with `textContent` into `<aside data-wma-generated="summary" role="note">` with fixed readable CSS and a "generated by the webpage agent" note. Default placement: start of the article body (container of the first substantial paragraph in the main content, below the h1), never as a flex/grid item next to the title. Each candidate placement is measured before/after (h1 width and line count, main content, container and its children, sideways scroll, the block itself); a placement that squeezes anything below 80% is removed and the next is tried, else `layout_rejected`. Verified: exact text, main text unchanged, protected_visible, layout re-measured. Reversible. |
 | `remove_elements` | Remove from the DOM (reinserted on undo). |
 | `set_attributes` | Set or remove any attributes. Reversible. |
 | `add_css` | Page-wide `<style>` element. Reversible. |
+| `reduce_motion` | Optional scope `ref`. Freezes CSS/script animations in place (finite ones such as fades jump to their end state), pauses videos and keeps them paused, shows animated GIF/WebP/APNG images as a still frame on an agent canvas (the image is hidden, never blanked), pauses SVG SMIL and marquees, pins rotating placeholder text, and keeps freezing content added later. Checks DOM counts plus 4 screenshots ~0.5 s apart and names regions that still change; reports what it cannot stop (iframes, script-drawn canvases, CSS background GIFs). Not rolled back on a failed check. Reversible. |
+| `add_css` | Page-wide `<style>` element. Reversible. Rolled back if it newly clips main-content text. |
 | `read_text` | Page or element `innerText`, paged by offset/limit. |
 | `run_script` | Arbitrary JavaScript in the page (20 s timeout, result JSON returned). **Not undoable.** |
 | `click`, `type_text`, `press_key`, `scroll`, `wait` | Real Playwright input on an element ref. Navigation clears the run's journal (old document is gone). **Not undoable.** |
@@ -444,6 +459,8 @@ All routes check ownership via the signed cookie (404 for missing or foreign ses
 | `reorder_group` | Complete permutation of the same parent's items only; moves the original nodes (listeners kept) |
 | `filter_group` | Reversible hide of non-matching items; unknown values never match numeric filters |
 | `render_table` | Built from a dataset with `textContent` and validated http(s) links. Optional sort, filter and unit-price column. `hideOriginal` is optional. |
+| `verify` | Model-requested independent assertions (see above), including `text_not_clipped` (compared with the run's start) |
+| `convert_units` | Prices to `targetCurrency` and/or measurements to `system` (`imperial` = US customary, or `metric`): length, weight, volume, °C/°F, `80x28x202 cm` sizes, ranges. Code finds and parses the values (locale separators; ambiguous `kr`/`$`/`¥` resolved from `sourceCurrency` or the page's lang/domain/path, otherwise refused) and converts with exact unit factors and the bundled, dated ECB rates (`lib/tools/fx-rates.ts`); the model never supplies a rate. Adds one marked "≈ …" label per value element, originals untouched. Verified by re-reading and recomputing every value; undoable. |
 | `verify` | Model-requested independent assertions (see above) |
 | `undo_last_step` | Reverts the latest step of this run (repair) |
 | `finish` | `done`, `needs_clarification` (one question) or `cannot_do` |
