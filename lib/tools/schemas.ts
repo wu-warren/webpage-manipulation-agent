@@ -96,7 +96,8 @@ export const TOOL_SCHEMAS = {
   set_attributes: z
     .object({ ref: Ref, attributes: z.record(z.string().regex(/^[a-zA-Z_:][a-zA-Z0-9_:.-]{0,60}$/), z.string().max(20000).nullable()).describe("value null removes the attribute") })
     .strict(),
-  add_css: z.object({ css: z.string().min(1).max(100000).describe("a stylesheet added to the page, e.g. 'body{background:#111;color:#eee}'") }).strict(),
+  add_css: z.object({ css: z.string().min(1).max(100000).describe("a stylesheet added to the page, e.g. 'a{color:#0645ad} h1{font-size:2rem}'") }).strict(),
+  set_page_background: z.object({ color: z.string().min(1).max(100).describe("CSS color, e.g. 'red' or '#fdf6e3'") }).strict(),
   read_text: z.object({ ref: Ref.optional(), offset: z.number().int().min(0).optional(), limit: z.number().int().min(100).max(30000).optional() }).strict(),
   run_script: z
     .object({ code: z.string().min(1).max(50000).describe("JavaScript function body run in the page; may use await; `return` a JSON-serializable value") })
@@ -150,7 +151,7 @@ export type ToolName = keyof typeof TOOL_SCHEMAS;
 export const TOOL_NAMES = Object.keys(TOOL_SCHEMAS) as ToolName[];
 export const MUTATING: ReadonlySet<ToolName> = new Set([
   "compare_unit_prices", "hide_elements", "set_styles", "add_labels", "reorder_group", "filter_group", "render_table",
-  "replace_text", "convert_recipe_units", "block_ads", "set_text", "set_html", "insert_html", "remove_elements", "set_attributes", "add_css", "run_script",
+  "replace_text", "convert_recipe_units", "block_ads", "set_text", "set_html", "insert_html", "remove_elements", "set_attributes", "add_css", "set_page_background", "run_script",
   "click", "type_text", "press_key", "navigate", "go_back", "go_forward", "reload",
 ]);
 /** Tools whose effects the undo journal cannot reverse. */
@@ -176,6 +177,7 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   insert_html: "Insert new HTML before/after/inside (prepend/append) an anchor element: new paragraphs, banners, summaries, images, lists. Returns refs of inserted elements. Reversible.",
   remove_elements: "Delete elements from the DOM entirely (unlike hide). Reversible.",
   set_attributes: "Set or remove attributes (href, src, alt, class, id, title, contenteditable, aria-*, data-*...). null removes. Reversible.",
+  set_page_background: "Change the background color of the whole page: recolors html, body AND the full-width layers sites paint over body (main wrappers, footers), which body-only CSS misses. ALWAYS use this for 'change the background' requests. Reversible.",
   add_css: "Add a page-wide stylesheet (selectors, :hover, @media, dark mode, fonts, layout). Best for sweeping visual changes. Reversible.",
   read_text: "Read the page's (or an element's) visible text in chunks. Use it to see the actual wording before editing, summarizing or translating.",
   run_script: "Run arbitrary JavaScript in the page (function body; can use await; return a JSON value). Escape hatch for anything other tools cannot do. NOT undoable by the journal — prefer other tools when they suffice.",

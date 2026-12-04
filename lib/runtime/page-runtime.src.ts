@@ -1304,6 +1304,36 @@ function install(key: string): boolean {
       return { stepId: step.id, popupsBlocked: step.patches.length - 1, adSlotsHidden: adSlots, watching: a.watch !== false, stillVisible, blocked };
     },
 
+    set_page_background: (a) => {
+      // Sites often paint full-width opaque wrappers (main, footer) over <body>, so recoloring body alone
+      // shows only the edges. Recolor html, body and every visible in-flow layer that spans the page width.
+      const color = String(a.color ?? "");
+      const step = newStep(a.txId, "set_page_background");
+      const layers: Element[] = [document.documentElement, document.body];
+      for (const el of Array.from(document.body.querySelectorAll("*"))) {
+        if (el.closest("[" + GEN_ATTR + "]")) continue;
+        const cs = getComputedStyle(el);
+        if (cs.position === "fixed" || cs.position === "absolute" || cs.display === "none" || cs.visibility === "hidden") continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < innerWidth * 0.9 || r.height < 150) continue;
+        const m = cs.backgroundColor.match(/rgba?\(([^)]+)\)/);
+        if (!m) continue;
+        const alpha = (m[1] ?? "").split(/[\s,\/]+/).filter(Boolean)[3];
+        if (alpha !== undefined && Number(alpha.replace("%", "")) / (alpha.endsWith("%") ? 100 : 1) < 0.5) continue;
+        layers.push(el);
+      }
+      withMutation(() => {
+        for (const el of layers) setStyle(step, el as HTMLElement, "background-color", color, "important");
+      });
+      if (!step.patches.some((p) => p.kind === "style" && (p as { next?: string }).next)) {
+        withMutation(() => undoStep(step));
+        throw new ToolError("invalid_style", "The browser rejected the color: " + color);
+      }
+      commit(step);
+      const label = (el: Element) => el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof (el as HTMLElement).className === "string" && (el as HTMLElement).className.trim() ? "." + (el as HTMLElement).className.trim().split(/\s+/)[0] : "");
+      return { stepId: step.id, layers: layers.length, recolored: layers.slice(0, 20).map(label) };
+    },
+
     add_css: (a) => {
       const st = document.createElement("style");
       st.setAttribute(GEN_ATTR, "css");

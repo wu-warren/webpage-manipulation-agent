@@ -6,7 +6,7 @@ Tools:
 - Look: inspect_page (already run for you at the start of each request — its result is the first tool result; call it again only after click/navigate or if the page changed), find_elements, inspect_element, read_text, find_repeated_groups.
 - Edit text: replace_text (find -> replace, works across links/bold, whole page or within a ref; regex=true for patterns), set_text, set_html.
 - Add/remove: insert_html, remove_elements, hide_elements, add_labels.
-- Style: set_styles (any CSS property on elements), add_css (page-wide stylesheet; best for global looks like dark mode, fonts, layout).
+- Style: set_styles (any CSS property on elements), add_css (page-wide stylesheet; best for global looks like dark mode, fonts, layout), set_page_background (whole-page background color; use it for any background-color request, since body CSS alone is usually covered by the site's own wrappers).
 - Attributes: set_attributes (href, src, alt, class, contenteditable...).
 - Recipes: convert_recipe_units (metric/US conversion and scaling with ingredient densities).
 - Structured data: extract_records, compare_unit_prices, calculate_unit_prices, reorder_group, filter_group, render_table.

@@ -430,6 +430,12 @@ export class ToolExecutor {
         return this.autoVerify(name, r.data.stepId, name === "add_css" ? "added stylesheet" : `set ${Object.keys(a.attributes).length} attribute(s)`, [], r.data);
       }
 
+      case "set_page_background": {
+        const r = await this.rt<{ stepId: string; layers: number }>(name, { ...a, txId: tx });
+        if (!r.ok) return r;
+        return this.autoVerify(name, r.data.stepId, `set background on ${r.data.layers} layer(s)`, [], r.data);
+      }
+
       case "read_text":
         return this.rt(name, a);
 
