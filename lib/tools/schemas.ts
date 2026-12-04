@@ -31,6 +31,7 @@ const Assertion = z.discriminatedUnion("type", [
   z.object({ type: z.literal("source_unchanged"), groupRef: GroupRef.optional(), refs: z.array(Ref).max(100).optional() }),
   z.object({ type: z.literal("table_rows"), tableRef: Ref, expected: z.number().int().min(0).max(300) }),
   z.object({ type: z.literal("protected_visible") }),
+  z.object({ type: z.literal("text_not_clipped") }).describe("no main-content text newly cut off by an overflow-clipping container or the viewport edge since this run started"),
 ]);
 export type AssertionT = z.infer<typeof Assertion>;
 
@@ -70,6 +71,19 @@ export const TOOL_SCHEMAS = {
     .strict(),
   hide_elements: z.object({ refs: z.array(Ref).min(1).max(500), reason: z.string().max(300).optional() }).strict(),
   set_styles: z.object({ refs: z.array(Ref).min(1).max(500), styles: Styles, important: z.boolean().optional().describe("default true (uses !important)") }).strict(),
+  readability: z
+    .object({
+      preset: z.enum(["dyslexia", "low_vision", "plain"]).optional().describe("default plain; the other arguments override the preset's values"),
+      ref: Ref.optional().describe("element whose text to restyle; default the page's main content"),
+      fontFamily: z.string().regex(/^[A-Za-z0-9 ,-]{1,120}$/, "comma-separated font names (letters, digits, spaces, hyphens)").optional(),
+      fontSize: z.number().min(12).max(40).optional().describe("body text size in px"),
+      lineHeight: z.number().min(1).max(3).optional().describe("unitless, e.g. 1.7"),
+      letterSpacing: z.number().min(0).max(0.3).optional().describe("in em, e.g. 0.05"),
+      wordSpacing: z.number().min(0).max(0.6).optional().describe("in em, e.g. 0.16"),
+      maxLineLength: z.number().int().min(30).max(120).optional().describe("max characters per line of paragraphs (ch)"),
+      colors: z.enum(["keep", "soft", "high_contrast", "dark"]).optional().describe("soft = dark text on cream, high_contrast = black on white, dark = light text on near-black"),
+    })
+    .strict(),
   replace_text: z
     .object({
       find: z.string().min(1).max(5000).describe("exact text as shown on the page (whitespace/quote/dash variants match), or a JS regex source if regex=true"),
@@ -140,7 +154,7 @@ export const TOOL_SCHEMAS = {
 export type ToolName = keyof typeof TOOL_SCHEMAS;
 export const TOOL_NAMES = Object.keys(TOOL_SCHEMAS) as ToolName[];
 export const MUTATING: ReadonlySet<ToolName> = new Set([
-  "compare_unit_prices", "hide_elements", "set_styles", "add_labels", "reorder_group", "filter_group", "render_table",
+  "compare_unit_prices", "hide_elements", "set_styles", "readability", "add_labels", "reorder_group", "filter_group", "render_table",
   "replace_text", "set_text", "set_html", "insert_html", "remove_elements", "set_attributes", "add_css", "run_script",
   "click", "type_text", "press_key", "navigate", "go_back", "go_forward", "reload",
 ]);
@@ -157,7 +171,9 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   compare_unit_prices:
     "One-shot unit-price comparison for a product group: extracts title/price/quantity/link, computes unit prices deterministically, adds computed labels (or a comparison table) and optionally sorts best value first — all verified. Preferred over calling the individual steps.",
   hide_elements: "Hide elements with display:none (reversible).",
-  set_styles: "Set any inline CSS properties on elements (kebab-case names, any valid values). Reversible.",
+  set_styles: "Set any inline CSS properties on elements (kebab-case names, any valid values). Reversible. Rolled back if it newly cuts off main-content text.",
+  readability:
+    "Make text easier to read without touching the layout (use for dyslexia, low vision, 'easier to read', 'bigger text', 'shorter lines'). Adds one reversible stylesheet that restyles only text blocks (p, li, dd, blockquote, figcaption, table cells, headings) inside ref (default: main content); line length is limited on the paragraphs themselves. Presets: dyslexia = Verdana-style sans-serif, 20px, line-height 1.7, letter/word spacing, ~65-character lines, left-aligned, dark text on cream; low_vision = 24px, black on white; plain = 18px sans-serif. Explicit arguments override the preset. Verified: styles applied, contrast, and no text newly cut off (widgets that cannot fit bigger text are left unchanged and reported).",
   add_labels: "Add visible agent-marked badge labels to elements. Use {calcId} for computed unit prices.",
   replace_text: "Edit existing page text in place: find text (literal, or regex=true) and replace it, across the whole page or within ref. Works across inline tags (links, bold). Use this for rewording, translating, correcting or changing any text, numbers or prices. Reversible.",
   set_text: "Replace ALL content of an element with plain text (drops its child elements). Reversible.",
@@ -165,7 +181,7 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   insert_html: "Insert new HTML before/after/inside (prepend/append) an anchor element: new paragraphs, banners, summaries, images, lists. Returns refs of inserted elements. Reversible.",
   remove_elements: "Delete elements from the DOM entirely (unlike hide). Reversible.",
   set_attributes: "Set or remove attributes (href, src, alt, class, id, title, contenteditable, aria-*, data-*...). null removes. Reversible.",
-  add_css: "Add a page-wide stylesheet (selectors, :hover, @media, dark mode, fonts, layout). Best for sweeping visual changes. Reversible.",
+  add_css: "Add a page-wide stylesheet (selectors, :hover, @media, dark mode, fonts, layout). Best for sweeping visual changes. Reversible. Rolled back if it newly cuts off main-content text.",
   read_text: "Read the page's (or an element's) visible text in chunks. Use it to see the actual wording before editing, summarizing or translating.",
   run_script: "Run arbitrary JavaScript in the page (function body; can use await; return a JSON value). Escape hatch for anything other tools cannot do. NOT undoable by the journal — prefer other tools when they suffice.",
   click: "Click an element (links, buttons, tabs, toggles) like a user. May navigate; refs from the old page become stale. Not undoable.",
@@ -180,7 +196,7 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   reorder_group: "Reorder the actual items of a group (keeps original nodes). Use calcId to sort by unit price (unrankable items go last) or datasetId+sortBy for a field. Refused if the sort field could not be read for most items: re-extract it first.",
   filter_group: "Show only matching items of a group, hiding others reversibly. Use datasetId+where for data-driven filters; for a word that appears on the items (e.g. a 'vegetarian' tag) use where {field:'_text', op:'contains'}.",
   render_table: "Insert an agent-generated table built from a dataset (safe text + validated links) before/after an anchor. Optional sort, filter and unit-price column. Item links are carried over automatically. Refused if a column is unknown for every row or the sort field is unread for most rows: re-extract with a better hint, or leave the column out and say so.",
-  verify: "Independently re-check the live DOM: hidden/visible, removed, style, text_count, labels_present, sorted_by_unit_price, source_unchanged, table_rows, protected_visible.",
+  verify: "Independently re-check the live DOM: hidden/visible, removed, style, text_count, labels_present, sorted_by_unit_price, source_unchanged, table_rows, protected_visible, text_not_clipped.",
   undo_last_step: "Revert the most recent change made in this run (use when a result is wrong).",
   finish: "End the run. outcome=done after the change is made; needs_clarification to ask ONE question; cannot_do only if it is technically impossible.",
 };

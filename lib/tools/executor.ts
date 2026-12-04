@@ -19,6 +19,27 @@ export interface Dataset {
 export interface Calc { id: string; datasetId: string; result: ReturnType<typeof calculateUnitPrices>; priceField: string; quantityField: string }
 export interface StepRecord { stepId: string; tool: ToolName; summary: string; verified: boolean }
 export interface VerificationRecord { tool: string; assertion: string; pass: boolean; expected: unknown; actual: unknown }
+/** Main-content text blocks whose text is cut off by a clipping container or the viewport edge (refs, by identity). */
+export interface ClipSnapshot { scopeRef: string | null; refs: string[]; sampled: number; docOverflowX: number }
+
+/** Server-side checks the model cannot request directly (extra keys are stripped by the zod schema). */
+type InternalCheck =
+  | { type: "text_not_clipped"; clipBaseline: ClipSnapshot | null }
+  | { type: "styles_applied"; refs: string[]; expect: Record<string, string> }
+  | { type: "min_contrast"; refs: string[]; min: number };
+type Check = AssertionT | InternalCheck;
+
+/** Tools whose layout effects are checked for newly clipped text (and which take their own pre-step snapshot). */
+const CLIP_GUARDED: ReadonlySet<ToolName> = new Set(["set_styles", "add_css", "readability"]);
+const CLIP_HINT =
+  "Text was pushed past a clipping edge. Do not set width, max-width, margins, transforms or position on <main>, <body> or layout wrappers; for easier reading call readability (preset), or style the text blocks (p, li) themselves.";
+
+/** Reading presets (British Dyslexia Association style guide; WCAG 1.4.8/1.4.12 spacing). Explicit args override them. */
+export const READABILITY_PRESETS = {
+  dyslexia: { fontFamily: "Verdana, Arial, Helvetica, sans-serif", fontSize: 20, lineHeight: 1.7, letterSpacing: 0.05, wordSpacing: 0.16, maxLineLength: 65, colors: "soft" },
+  low_vision: { fontFamily: "Atkinson Hyperlegible, Verdana, Arial, sans-serif", fontSize: 24, lineHeight: 1.6, letterSpacing: 0.03, wordSpacing: 0.1, maxLineLength: 60, colors: "high_contrast" },
+  plain: { fontFamily: "Arial, Helvetica, sans-serif", fontSize: 18, lineHeight: 1.6, letterSpacing: 0, wordSpacing: 0, maxLineLength: 75, colors: "keep" },
+} as const;
 
 export interface RunState {
   txId: string;
@@ -35,6 +56,8 @@ export interface RunState {
   unjournaled: { tool: string; summary: string }[];
   /** Set when the page navigated during the run (journal steps of the old document are gone). */
   navigated: boolean;
+  /** Clipped main-content text before this run's first change; `text_not_clipped` counts only blocks clipped since. */
+  clipBaseline: ClipSnapshot | null;
 }
 export interface PageProfile {
   title: string | null;
@@ -47,7 +70,7 @@ export interface PageProfile {
 }
 
 export function newRunState(txId: string): RunState {
-  return { txId, datasets: new Map(), calcs: new Map(), steps: [], verifications: [], baseline: null, usedSteps: [], unjournaled: [], navigated: false, profile: { title: null, url: null, hasMainContent: null, landmarks: null, distractionCandidates: null, groups: [], extractedFields: [] } };
+  return { txId, datasets: new Map(), calcs: new Map(), steps: [], verifications: [], baseline: null, usedSteps: [], unjournaled: [], navigated: false, clipBaseline: null, profile: { title: null, url: null, hasMainContent: null, landmarks: null, distractionCandidates: null, groups: [], extractedFields: [] } };
 }
 
 const sid = (p: string) => `${p}_${randomBytes(5).toString("hex")}`;
@@ -132,6 +155,9 @@ export class ToolExecutor {
       if (!this.state.baseline) {
         const o = await this.rt<any[]>("observe", { queries: [{ type: "page" }] });
         this.state.baseline = { mainFp: o.ok ? o.data[0]?.mainFp ?? null : null };
+      }
+      if (MUTATING.has(name as ToolName) && !UNJOURNALED.has(name as ToolName) && !CLIP_GUARDED.has(name as ToolName) && !this.state.clipBaseline) {
+        this.state.clipBaseline = await this.clipSnapshot();
       }
       const res = await this.dispatch(name as ToolName, args);
       if (res.ok) this.record(name as ToolName, args, res.data as any);
@@ -232,12 +258,65 @@ export class ToolExecutor {
       }
 
       case "set_styles": {
+        const before = await this.clipSnapshot();
+        this.state.clipBaseline ??= before;
         const r = await this.rt<{ stepId: string; contrastAfter: number[]; rejected: string[] }>("set_styles", { refs: a.refs, styles: a.styles, important: a.important, txId: tx });
         if (!r.ok) return r;
-        const checks: AssertionT[] = [];
+        const checks: Check[] = [];
         if (a.styles["font-size"]?.endsWith("px")) checks.push(...a.refs.slice(0, 10).map((ref: string) => ({ type: "style", ref, property: "font-size", equals: a.styles["font-size"] }) as AssertionT));
+        checks.push({ type: "text_not_clipped", clipBaseline: before });
         const res = await this.autoVerify(name, r.data.stepId, `styled ${a.refs.length} element(s): ${Object.keys(a.styles).join(", ")}`, checks, { contrastAfter: r.data.contrastAfter });
         if (r.data.rejected?.length) res.warnings = [`browser ignored invalid values for: ${r.data.rejected.join(", ")}`];
+        return res;
+      }
+
+      case "readability": {
+        const p = READABILITY_PRESETS[(a.preset ?? "plain") as keyof typeof READABILITY_PRESETS];
+        const cfg = {
+          fontFamily: a.fontFamily ?? p.fontFamily,
+          fontSize: a.fontSize ?? p.fontSize,
+          growOnly: a.fontSize === undefined, // a preset size never shrinks text that is already larger
+          lineHeight: a.lineHeight ?? p.lineHeight,
+          letterSpacing: a.letterSpacing ?? p.letterSpacing,
+          wordSpacing: a.wordSpacing ?? p.wordSpacing,
+          maxLineLength: a.maxLineLength ?? p.maxLineLength,
+          colors: a.colors ?? p.colors,
+        };
+        const before = await this.clipSnapshot(a.ref);
+        if (!a.ref) this.state.clipBaseline ??= before;
+        else this.state.clipBaseline ??= await this.clipSnapshot();
+        type Applied = { fontFamily: string; fontSize: number; lineHeight: number; letterSpacing: number; wordSpacing: number; maxLineLength: number | null; colors: string; textColor: string | null };
+        const r = await this.rt<{ stepId: string; scopeRef: string; scope: string; styledBlocks: number; sampleRefs: string[]; applied: Applied }>("readability", { ...cfg, ref: a.ref, txId: tx });
+        if (!r.ok) return r;
+        const d = r.data;
+        // Repair, inside the same journal step: where bigger text would be cut off (a narrow widget with
+        // overflow hidden), leave those blocks unchanged instead of failing the whole page. At most two passes.
+        const left = new Set<string>();
+        const known = before?.refs ?? [];
+        let styledBlocks = d.styledBlocks;
+        for (let pass = 0; pass < 2; pass++) {
+          await this.settleTransitions();
+          const now = await this.clipSnapshot(before?.scopeRef ?? d.scopeRef, known);
+          if (!now || now.newCount === 0) break;
+          const fresh = now.refs.filter((x) => !known.includes(x));
+          const x = await this.rt<{ excluded: number; refs: string[]; styledBlocks: number }>("readability_exclude", { stepId: d.stepId, refs: fresh });
+          if (!x.ok || x.data.excluded === 0) break;
+          for (const ref of x.data.refs) left.add(ref);
+          styledBlocks = x.data.styledBlocks;
+        }
+        const leftUnchanged = d.styledBlocks - styledBlocks;
+        const samples = d.sampleRefs.filter((ref) => ref && !left.has(ref));
+        const ap = d.applied;
+        const expect: Record<string, string> = { "font-family": ap.fontFamily, "font-size": `${ap.fontSize}px`, "line-height": String(ap.lineHeight) };
+        if (ap.letterSpacing > 0) expect["letter-spacing"] = `${ap.letterSpacing}em`;
+        if (ap.wordSpacing > 0) expect["word-spacing"] = `${ap.wordSpacing}em`;
+        if (ap.textColor) expect.color = ap.textColor;
+        const checks: Check[] = [{ type: "styles_applied", refs: samples, expect }, { type: "text_not_clipped", clipBaseline: before }];
+        if (ap.textColor) checks.push({ type: "min_contrast", refs: samples, min: 4.5 });
+        const what = `${ap.fontSize}px, line-height ${ap.lineHeight}, letter-spacing ${ap.letterSpacing}em, word-spacing ${ap.wordSpacing}em${ap.maxLineLength ? `, lines ≤ ${ap.maxLineLength} characters` : ""}${ap.colors !== "keep" ? `, colors ${ap.colors}` : ""}`;
+        const summary = `readability (${a.preset ?? "plain"}) on ${styledBlocks} text blocks in ${d.scope}: ${what}${leftUnchanged ? `; ${leftUnchanged} left unchanged (bigger text would be cut off there)` : ""}`;
+        const res = await this.autoVerify(name, d.stepId, summary, checks, { scope: d.scope, styledBlocks, leftUnchanged, applied: ap });
+        if (res.ok && leftUnchanged) res.warnings = [`${leftUnchanged} text block(s) in narrow widgets were left unchanged because bigger text would be cut off there.`];
         return res;
       }
 
@@ -392,11 +471,18 @@ export class ToolExecutor {
         return this.autoVerify(name, r.data.stepId, `removed ${r.data.removed} element(s)`, a.refs.slice(0, 50).map((ref: string) => ({ type: "removed", ref }) as AssertionT));
       }
 
-      case "set_attributes":
-      case "add_css": {
+      case "set_attributes": {
         const r = await this.rt<{ stepId: string }>(name, { ...a, txId: tx });
         if (!r.ok) return r;
-        return this.autoVerify(name, r.data.stepId, name === "add_css" ? "added stylesheet" : `set ${Object.keys(a.attributes).length} attribute(s)`, [], r.data);
+        return this.autoVerify(name, r.data.stepId, `set ${Object.keys(a.attributes).length} attribute(s)`, [], r.data);
+      }
+
+      case "add_css": {
+        const before = await this.clipSnapshot();
+        this.state.clipBaseline ??= before;
+        const r = await this.rt<{ stepId: string }>(name, { ...a, txId: tx });
+        if (!r.ok) return r;
+        return this.autoVerify(name, r.data.stepId, "added stylesheet", [{ type: "text_not_clipped", clipBaseline: before }], r.data);
       }
 
       case "read_text":
@@ -547,6 +633,26 @@ export class ToolExecutor {
     this.state.navigated = true;
     this.state.steps = [];
     this.state.baseline = null;
+    this.state.clipBaseline = null;
+  }
+
+  /** Clipped text blocks in the scope (default main content). `known` refs are not counted as new. */
+  private async clipSnapshot(scopeRef?: string | null, known?: string[]): Promise<(ClipSnapshot & { newCount: number; newClipped: { ref: string; tag: string; text: string; hiddenPx: number; by: string }[] }) | null> {
+    const q = (ref?: string | null) => this.rt<any[]>("observe", { queries: [{ type: "text_clipping", ...(ref ? { ref } : {}), known: known ?? [] }] });
+    let o = await q(scopeRef);
+    if (scopeRef && !(o.ok && o.data[0]?.ok)) o = await q(null); // scope element gone: fall back to main content
+    const ob = o.ok ? o.data[0] : null;
+    if (!ob?.ok) return null;
+    return { scopeRef: ob.scopeRef ?? null, refs: ob.clippedRefs ?? [], sampled: ob.sampled ?? 0, docOverflowX: ob.docOverflowX ?? 0, newCount: ob.newCount ?? 0, newClipped: ob.newClipped ?? [] };
+  }
+
+  /** Let running CSS transitions finish (max 0.8 s) so layout checks see the final state, not the first frame. */
+  private async settleTransitions(): Promise<void> {
+    await this.page
+      .evaluate(
+        `(async () => { try { const t = document.getAnimations().filter((x) => typeof CSSTransition !== "undefined" && x instanceof CSSTransition && x.playState === "running"); if (!t.length) return 0; await Promise.race([Promise.all(t.map((x) => x.finished.catch(() => null))), new Promise((r) => setTimeout(r, 800))]); return t.length; } catch (e) { return -1; } })()`,
+      )
+      .catch(() => {});
   }
 
   /** After a user-like action: wait briefly for navigation or re-render. Returns true if the URL changed. */
@@ -579,19 +685,21 @@ export class ToolExecutor {
     return out;
   }
 
-  private async autoVerify(tool: ToolName, stepId: string, summary: string, checks: AssertionT[], extra?: unknown, order?: { groupRef: string; expectedOrder: string[] }, table?: { rows: Record<string, { text: string; href?: string } | null>[]; columns: string[] }): Promise<ToolResult> {
+  private async autoVerify(tool: ToolName, stepId: string, summary: string, checks: Check[], extra?: unknown, order?: { groupRef: string; expectedOrder: string[] }, table?: { rows: Record<string, { text: string; href?: string } | null>[]; columns: string[] }): Promise<ToolResult> {
     const results = await this.runAssertions(checks, tool, order, table);
     const failed = results.filter((r) => !r.pass);
     if (failed.length) {
       const u = await this.rt<{ ok: boolean; conflicts: string[] }[]>("undo_steps", { stepIds: [stepId] });
       const rolledBack = u.ok && u.data.every((x) => x.ok);
-      return { ok: false, error: { code: "verification_failed", message: `Change rolled back${rolledBack ? "" : " (with conflicts)"}: ` + failed.map((f) => `${f.assertion} expected ${JSON.stringify(f.expected)} got ${JSON.stringify(f.actual)}`).join("; ").slice(0, 600) }, data: { results } };
+      const clipped = failed.some((f) => f.assertion === "text_not_clipped");
+      const detail = failed.map((f) => `${f.assertion} expected ${JSON.stringify(f.expected)} got ${typeof f.actual === "string" ? f.actual : JSON.stringify(f.actual)}`).join("; ").slice(0, clipped ? 450 : 600);
+      return { ok: false, error: { code: "verification_failed", message: `Change rolled back${rolledBack ? "" : " (with conflicts)"}: ${detail}${clipped ? " " + CLIP_HINT : ""}` }, data: { results } };
     }
     this.state.steps.push({ stepId, tool, summary, verified: true });
     return { ok: true, data: { stepId, summary, verified: results.map((r) => `${r.assertion}: pass`), ...(extra && typeof extra === "object" ? extra : {}) } };
   }
 
-  async runAssertions(checks: AssertionT[], tool: string, order?: { groupRef: string; expectedOrder: string[] }, table?: { rows: Record<string, { text: string; href?: string } | null>[]; columns: string[] }) {
+  async runAssertions(checks: Check[], tool: string, order?: { groupRef: string; expectedOrder: string[] }, table?: { rows: Record<string, { text: string; href?: string } | null>[]; columns: string[] }) {
     const out: VerificationRecord[] = [];
     const push = (assertion: string, pass: boolean, expected: unknown, actual: unknown) => out.push({ tool, assertion, pass, expected, actual });
     for (const c of checks) {
@@ -732,6 +840,48 @@ export class ToolExecutor {
           const intended = textChangers.has(tool) || this.state.steps.some((s) => textChangers.has(s.tool));
           const mainSame = !this.state.baseline?.mainFp || !ob?.mainFp || ob.mainFp === this.state.baseline.mainFp || intended;
           push("protected_visible(main content visible)", !!mainOk && !!mainSame, "main visible & unchanged text", ob?.ok ? { mainVisible: ob.mainVisible, mainTextUnchanged: mainSame } : ob?.error);
+          break;
+        }
+        case "text_not_clipped": {
+          // Internal checks carry the pre-step snapshot; a model-requested check compares with the run's start.
+          const internal = "clipBaseline" in c;
+          const base = internal ? c.clipBaseline : this.state.clipBaseline;
+          if (!internal && !base) {
+            this.state.clipBaseline = await this.clipSnapshot();
+            push("text_not_clipped", true, "no text newly cut off", "no layout change in this run yet");
+            break;
+          }
+          await this.settleTransitions();
+          const now = await this.clipSnapshot(base?.scopeRef, base?.refs ?? []);
+          if (!now) {
+            push("text_not_clipped", false, "no text newly cut off", "could not measure the page");
+            break;
+          }
+          const pre = now.refs.length - now.newCount;
+          const actual = now.newCount === 0
+            ? `0 newly clipped (${now.sampled} text blocks checked${pre ? `; ${pre} were already clipped before` : ""})`
+            : `${now.newCount} text block(s) newly cut off, e.g. ${now.newClipped.slice(0, 3).map((x) => `${x.tag} "${x.text.slice(0, 40)}" (${x.hiddenPx}px hidden by ${x.by})`).join(", ")}${now.docOverflowX > (base?.docOverflowX ?? 0) ? `; page now scrolls sideways by ${now.docOverflowX}px` : ""}`;
+          push("text_not_clipped", now.newCount === 0, "no text newly cut off", actual);
+          break;
+        }
+        case "styles_applied": {
+          const props = Object.keys(c.expect);
+          const o = c.refs.length ? await this.rt<any[]>("observe", { queries: c.refs.map((ref) => ({ type: "element", ref, styles: [...props, "font-size"] })) }) : null;
+          const bad: string[] = [];
+          c.refs.forEach((ref, i) => {
+            const ob = o?.ok ? o.data[i] : null;
+            if (!ob?.ok) return void bad.push(`${ref}: ${ob?.error ?? "unreadable"}`);
+            const fs = parseFloat(String(ob.style["font-size"]));
+            for (const p of props) if (!styleMatches(p, c.expect[p]!, String(ob.style[p]), Number.isFinite(fs) ? fs : null)) bad.push(`${ref} ${p}: ${ob.style[p]}`);
+          });
+          push(`styles_applied(${c.refs.length} text blocks)`, c.refs.length > 0 && bad.length === 0, c.expect, c.refs.length === 0 ? "no styled text block to check" : bad.length ? bad.slice(0, 4).join("; ") : "all match");
+          break;
+        }
+        case "min_contrast": {
+          const o = c.refs.length ? await this.rt<any[]>("observe", { queries: c.refs.map((ref) => ({ type: "element", ref })) }) : null;
+          const vals = o?.ok ? o.data.filter((x: any) => x?.ok).map((x: any) => Number(x.contrast)) : [];
+          const min = vals.length ? Math.min(...vals) : null;
+          push(`contrast(${c.refs.length} text blocks)`, min !== null && min >= c.min, `>= ${c.min}`, min);
           break;
         }
       }
