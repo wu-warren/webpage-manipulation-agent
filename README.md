@@ -155,6 +155,7 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | Browser egress policy: allowlist navigation, private/metadata IPs, WebSockets, popups, downloads | Verified (local Chromium) | `tests/browser/security.test.ts`, `tests/unit/security.test.ts` |
 | OKF: curated recipe retrieval, safe parser, linked bundle export (ZIP), single-recipe import, recipe reuse | Verified | `tests/unit/okf.test.ts`, smoke test |
 | UI: screenshot preview, streaming trace, verification, undo, export/import | Verified manually (local mode, mock planner) | Smoke test |
+| **Interactive live view** (frames over SSE, click/scroll/type replayed in the isolated page, input rules, navigation sync) | **Verified locally** (2026-12-03, branch `live-browser`): browser tests, a manual check in `npm run dev`, and an SSE smoke test on a production build (`next start`). **Not verified behind Azure ingress yet.** | `tests/browser/live.test.ts` |
 | **MIT Parley runtime model** | **Verified live** (2026-12-03): `https://parley.api.mit.edu/v1`, `gpt-5.4-mini`, OpenAI style, native tool calls. A real run on fixture A (unit prices + sort) ended `verified`. The Anthropic style returns 404 on Parley. | `scripts/parley-smoke.ts --probe`, `scripts/debug-run.ts` |
 | **Single-server mode** (`APP_MODE=server`: one always-on container with in-process Chromium; no Browserbase or Redis needed) | Verified locally (`next start` with server settings). The Docker image itself is not built yet (no Docker on the dev machine). | Curl smoke test; capacity and sweeper browser test |
 | **Azure Container Apps deploy** (free via Azure for Students) | **Verified live** (2026-12-03): auto-deploy from `main`; real Parley runs on a fixture and on bbc.com ended `verified` at the public URL | `.github/workflows/deploy-azure.yml`, [Deployment](#deployment) |
@@ -169,7 +170,7 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 >
 > **Before your session ends, you must update this section for the agent after you.** Follow the [handoff protocol](#handoff-protocol) at the end of this section.
 
-**Last updated:** 2026-12-03 by Claude Code (Opus 5.5), branch `agent-implementation`, which is merged into `main`.
+**Last updated:** 2026-12-03 ~21:00 EST by Claude Code (Opus 5.5) on Luca's shift, branch `live-browser` (not merged into `main` and not deployed when written).
 
 ### Current state
 
@@ -180,7 +181,7 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | Public URL | `https://webpage-agent.ashyriver-c4e172e2.northcentralus.azurecontainerapps.io`. See "Deploy status" below. |
 | Deploy pipeline | Push to `main` → `.github/workflows/deploy-azure.yml`: test, then build, then push to ACR, then roll the Container App, then the health check. Teammates need GitHub write access only. |
 | Allowed sites | `APPROVED_DOMAINS=*` (any public https site), chosen by the project owner. See `knowledge/security/threat-model.md`. |
-| Interactive live browser | **Not implemented.** This is the top priority; spec below. |
+| Interactive live browser | **Implemented and verified locally** on branch `live-browser` (see "Live view" under [Architecture](#architecture)). Not deployed: merging to `main` deploys it. |
 | Real-model evals | **Not run.** The blind set (`fixtures/blind`, B01–B08) has never been run or tuned against. |
 
 **Deploy status (verified 2026-12-03, commit `50e511c`):**
@@ -211,28 +212,11 @@ To re-check, run `gh run list -R wu-warren/webpage-manipulation-agent` and `curl
 
 ### Priority work queue
 
-1. **Interactive live browser.** Users should see and drive the remote Chromium, not just screenshots.
-   - **Server:**
-     - Add a custom Node server (`server.ts`) that wraps Next.js and accepts WebSocket upgrades on `/api/session/:id/live`. Next route handlers cannot do WebSockets.
-     - Use the `ws` npm package.
-     - Check the owner cookie and Origin on upgrade.
-   - **Streaming:** CDP `Page.startScreencast` (JPEG) to the client. The client sends mouse, wheel and keyboard events, which are replayed with Playwright `page.mouse` / `page.keyboard`.
-   - **Input rules:**
-     - Block typing into password, credit-card and file inputs.
-     - Block form submission and downloads.
-     - Navigation goes through the existing egress guard (`lib/browser/guard.ts`).
-   - **Navigation by the user:**
-     - Invalidate the agent's element refs and reset the undo journal for the new document.
-     - Update the session URL after re-checking the URL policy.
-     - Tell the user that earlier edits are gone.
-   - **While an agent run is active:** pause user input (reuse the session lock).
-   - **Dockerfile / start script:** run the custom server instead of `next start`, still on port 7860.
-   - **Tests:** input forwarding, blocked password typing and form submits, navigation reset, input blocked during runs, ownership on the socket.
-   - **Owner decisions (proposed, not yet confirmed):**
-     - Block password typing and form submits.
-     - Navigating away drops agent edits.
-
-     Confirm with the owner if possible.
+1. **Ship the live view.** It is on branch `live-browser`.
+   - Merge into `main` (this deploys), then check the public URL in a clean browser: the LIVE badge appears, frames move when you scroll, and a run's edits appear live.
+   - Azure Container Apps ingress must pass the SSE stream through unbuffered. Locally `next start` streams fine. If frames do not arrive behind Azure, the UI falls back to screenshots on its own.
+   - Confirm the input rules with the owner. Implemented defaults: block password/card/file/frame typing; stop form submits except GET site searches; navigating to a new document discards agent edits.
+   - It was built with SSE + POST rather than the originally specified custom WebSocket server. The reasons are in `knowledge/log.md`.
 2. **Real-model evals.**
    - Run `npm run eval -- --set all` (held-out H01–H12 plus blind B01–B08). It costs MIT Parley credits, roughly cents to about $1.
    - Record results in `evals/REPORT.md`: model, timestamp, pass counts, failure modes and whether rollback worked.
@@ -251,6 +235,8 @@ To re-check, run `gh run list -R wu-warren/webpage-manipulation-agent` and `curl
 - **OIDC subject format:** GitHub OIDC subjects now include owner and repo IDs: `repo:wu-warren@129912809/webpage-manipulation-agent@1482686702:ref:refs/heads/main`. Both the old and new subject formats are registered on app `webpage-agent-github-deploy`.
 - **Hugging Face:** Docker Spaces need HF PRO, on organizations and personal accounts alike. That's why we are on Azure.
 - **Parley schemas:** Parley rejects tool schemas with a top-level `anyOf`. `flattenUnion` in `lib/agent/loop.ts` handles this. Keep the unit test.
+- **SSE and compression:** the live stream sends `Cache-Control: no-store, no-transform`. Without `no-transform`, Next's compression can buffer the stream.
+- **Testing the live view with an automated browser:** some automation "type" actions insert text without key events, so nothing reaches the page. Use real key presses.
 
 ### Handoff protocol
 
@@ -372,7 +358,8 @@ Browser UI (app/page.tsx)
   │  same-origin JSON / NDJSON, signed HttpOnly owner cookie
   ▼
 Next.js route handlers (app/api/session/**, Node runtime)
-  │  lib/session/service.ts  — ownership, lock, idempotency, budgets, TTL, OKF export/import
+  │  lib/session/service.ts  — ownership, lock, idempotency, budgets, TTL, OKF export/import, navigation sync
+  │  lib/session/live.ts     — live view: screencast frames over SSE, input replay with input rules
   │  lib/agent/loop.ts       — bounded loop: model ⇄ tools, final status decided by verification
   │  lib/agent/providers/    — parley.ts (runtime LLM), mock.ts (opt-in offline planner)
   │  lib/tools/executor.ts   — zod-validated tools, server-side datasets/calcs, auto-verify + rollback
@@ -414,7 +401,9 @@ All routes check ownership via the signed cookie (404 for missing or foreign ses
 | `DELETE /api/session/[id]` | – | Releases the browser session |
 | `POST /api/session/[id]/run` | `{instruction, requestId, useSavedRecipe?}` | NDJSON stream: `started`, `model`, `tool_started`, `tool_result`, `verification`, `final`, `error` |
 | `POST /api/session/[id]/undo` | – | Undoes the latest committed run; reports conflicts |
-| `GET /api/session/[id]/screenshot` | – | Real JPEG of the isolated page |
+| `GET /api/session/[id]/screenshot` | – | Real full-page JPEG of the isolated page (fallback when the live view is unavailable) |
+| `GET /api/session/[id]/live` | – | Server-Sent Events: `ready`, `frame` (base64 JPEG of the viewport, ≤10/s), `nav` (page URL changed), `end` (`replaced`, `expired`, `browser_closed`, `unavailable`). One viewer per session. |
+| `POST /api/session/[id]/input` | `{events: [...]}` (≤60) | Replays `move`/`down`/`up`/`wheel` (coordinates as 0–1 fractions of the viewport) and `key` (one printable character or a named key). Returns `{ok, blocked?}`. 409 while an agent run holds the lock. |
 | `GET /api/session/[id]/export` | – | Sanitized OKF bundle (ZIP built in memory) |
 | `POST /api/session/[id]/recipe` | `{markdown}` | Imports one OKF recipe concept (≤32 KB). ZIP import is intentionally not implemented. |
 
@@ -477,6 +466,13 @@ See [knowledge/security/threat-model.md](knowledge/security/threat-model.md) and
   - Subresources must not resolve to private, loopback, link-local or metadata addresses, or use non-http(s) schemes.
   - WebSockets are closed, popups are closed, downloads are denied, service workers are blocked, and dialogs are dismissed.
   - *Limitation:* Chromium resolves DNS itself, so a rebinding race between our check and the browser's lookup is not fully closed. With Browserbase, routes are only active while a request is connected; Browserbase Navigation Policies are the provider-side control.
+- **Live view (person-driven input).**
+  - Input is replayed only through `POST …/input`: owner cookie, Origin check, strict schema, session lock, and a rate limit of 300 batches per 10 s per owner.
+  - Typing is blocked when the focused field is a password, file, card/CVV/IBAN/OTP-like or embedded-frame field.
+  - Form submits are stopped in the page unless the form is a GET site search, and every non-GET navigation is aborted at egress.
+  - Links still pass the egress guard. A blocked link reloads the original page with a notice, and `target=_blank` links open in the same view.
+  - After the person navigates or reloads, the session records the new page and marks earlier agent edits undone. Undo never targets a document that no longer exists.
+  - Gaps: click handlers that send data with `fetch` are not blocked (anonymous session only), and the field check runs in the page's main world. See the threat model.
 - **Prompt injection.**
   - Page text is delimited as untrusted data, and the system prompt forbids following it.
   - Permissions are enforced in code, not in the prompt: protected content, no price edits, label filters, an allowlist of tools.
@@ -723,6 +719,12 @@ The local adapter refuses to run on Vercel. Browser binaries are never bundled.
 - Server mode is single-instance by design: in-memory sessions, and a restart drops them.
 - In the Docker image, Chromium runs without its own sandbox (`CHROMIUM_NO_SANDBOX=1`). Isolation relies on the container plus the egress guard.
 - Main frame only. Iframes and shadow DOM are reported as unsupported.
+- Live view:
+  - It shows the viewport (1280×860) at up to about 10 frames per second.
+  - Ctrl/Cmd/Alt shortcuts and paste are not forwarded.
+  - One viewer per session: a second tab takes the stream over.
+  - The Browserbase adapter has no live view and falls back to screenshots.
+  - The session expiry slides while you interact, up to 3× the TTL (30 min by default).
 - Pages that continuously re-render (React lists, timers) can overwrite in-list edits. The end-of-run check detects this, rolls back and suggests the table output. A table sits outside the redrawn list and survives; this is tested with a simulated 1.5 s/round model in `tests/browser/slow-model.test.ts`.
 - European decimal commas (`2,49 €`) are not parsed as prices; those items are reported unrankable.
 - The in-page runtime is reachable by page scripts that enumerate `window` properties. The secret key name prevents collisions, not a determined hostile page. Page JS already controls its own DOM, and verification reads the DOM independently.

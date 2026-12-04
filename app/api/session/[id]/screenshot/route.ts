@@ -4,7 +4,7 @@ import { screenshot } from "@/lib/session/service";
 export const runtime = "nodejs";
 export const maxDuration = 30;
 
-// Real screenshot of the isolated browser page (read-only preview; no interactive live view is exposed).
+// Real full-page screenshot of the isolated browser page. Fallback when the live view (…/live) is unavailable.
 export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await ctx.params;

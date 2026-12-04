@@ -2,9 +2,9 @@
 // public instance) modes. Never on serverless platforms (getBrowserAdapter refuses on Vercel).
 // Each session gets its own BrowserContext (separate cookies/storage); contexts are capped and swept
 // when idle so abandoned sessions cannot exhaust memory.
-import type { Browser, BrowserContext, Page } from "playwright-core";
+import type { Browser, BrowserContext, Frame, Page } from "playwright-core";
 import { randomUUID } from "node:crypto";
-import type { BrowserAdapter, OpenResult } from "./adapter";
+import type { BrowserAdapter, LiveListener, OpenResult } from "./adapter";
 import { BrowserGoneError } from "./adapter";
 import { installGuard, type GuardStats } from "./guard";
 
@@ -105,6 +105,58 @@ export class LocalAdapter implements BrowserAdapter {
     const e = state.entries.get(handle);
     state.entries.delete(handle);
     if (e) await e.context.close().catch(() => {});
+  }
+
+  /**
+   * Live view: CDP Page.startScreencast on the session's page. Frames are acknowledged immediately so
+   * Chromium keeps sending them; the caller throttles what it forwards. The screencast is restarted after
+   * main-frame navigations, and an initial screenshot is sent so static pages show something at once.
+   */
+  async live(handle: string, l: LiveListener): Promise<() => Promise<void>> {
+    const e = state.entries.get(handle);
+    if (!e || e.page.isClosed()) throw new BrowserGoneError("Browser session ended");
+    const page = e.page;
+    const vp = page.viewportSize() ?? { width: 1280, height: 860 };
+    const cdp = await page.context().newCDPSession(page);
+    let stopped = false;
+    let restart: NodeJS.Timeout | undefined;
+    cdp.on("Page.screencastFrame", (f: { data: string; sessionId: number }) => {
+      cdp.send("Page.screencastFrameAck", { sessionId: f.sessionId }).catch(() => {});
+      if (!stopped) l.frame(f.data);
+    });
+    const start = async () => {
+      await cdp.send("Page.startScreencast", { format: "jpeg", quality: 60, maxWidth: vp.width, maxHeight: vp.height, everyNthFrame: 1 }).catch(() => {});
+      // Not awaited: withPage queues behind an agent run, and the stream must not wait for that.
+      void this.withPage(handle, (p) => p.screenshot({ type: "jpeg", quality: 60, timeout: 10_000 }))
+        .then((shot) => {
+          if (!stopped) l.frame(Buffer.from(shot).toString("base64"));
+        })
+        .catch(() => {});
+    };
+    const onNav = (f: Frame) => {
+      if (f !== page.mainFrame() || stopped) return;
+      l.navigated(f.url());
+      clearTimeout(restart);
+      restart = setTimeout(() => {
+        if (stopped) return;
+        void cdp.send("Page.stopScreencast").catch(() => {}).then(start);
+      }, 400);
+    };
+    const onClose = () => {
+      if (!stopped) l.closed();
+    };
+    page.on("framenavigated", onNav);
+    page.on("close", onClose);
+    await start();
+    return async () => {
+      if (stopped) return;
+      stopped = true;
+      clearTimeout(restart);
+      page.off("framenavigated", onNav);
+      page.off("close", onClose);
+      await cdp.send("Page.stopScreencast").catch(() => {});
+      await cdp.detach().catch(() => {});
+    };
   }
 }
 

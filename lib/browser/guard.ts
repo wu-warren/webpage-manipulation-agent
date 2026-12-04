@@ -36,10 +36,56 @@ export async function decide(rawUrl: string, isNav: boolean, opts: GuardOptions)
   return { allow: true };
 }
 
+/**
+ * Runs in every document before page scripts. With the live view a person can click and type in the
+ * page, so form submissions are stopped here: only GET forms that look like a site search may submit.
+ * Links with target=_blank open in the same tab (popups are closed below). A hostile page can work around
+ * this script; the route handler below independently aborts every non-GET navigation (classic POST forms).
+ */
+export const FORM_GUARD_SCRIPT = `(() => {
+  if (window.__wmaFormGuard) return;
+  Object.defineProperty(window, "__wmaFormGuard", { value: true });
+  const SEARCH_NAME = /^(q|query|search|search_query|s|k|kw|keyword|keywords|term|terms|text|wd)$/i;
+  function allowed(form, submitter) {
+    try {
+      const method = String((submitter && submitter.getAttribute && submitter.getAttribute("formmethod")) || form.method || "get").toLowerCase();
+      if (method !== "get") return false;
+      if (form.querySelector("input[type=password], input[type=file], input[type=email], input[type=tel], textarea")) return false;
+      if (form.getAttribute("role") === "search" || form.closest("[role=search]") || form.querySelector("input[type=search]")) return true;
+      if (/search/i.test((form.getAttribute("action") || "") + " " + form.id + " " + form.className)) return true;
+      return Array.from(form.elements).some((el) => el.name && el.type !== "hidden" && SEARCH_NAME.test(el.name));
+    } catch (e) {
+      return false;
+    }
+  }
+  window.addEventListener("submit", (e) => {
+    const f = e.target;
+    if (!(f instanceof HTMLFormElement) || !allowed(f, e.submitter)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }, true);
+  const P = HTMLFormElement.prototype;
+  const nativeSubmit = P.submit;
+  P.submit = function () {
+    if (allowed(this, null)) return nativeSubmit.call(this);
+  };
+  document.addEventListener("click", (e) => {
+    const a = e.target instanceof Element ? e.target.closest("a[target]") : null;
+    if (a && a.target !== "_self") a.target = "_self";
+  }, true);
+})();`;
+
 export async function installGuard(context: BrowserContext, opts: GuardOptions, stats: GuardStats) {
+  await context.addInitScript({ content: FORM_GUARD_SCRIPT });
   await context.route("**/*", async (route) => {
     const req = route.request();
     const isNav = req.isNavigationRequest();
+    if (isNav && req.method() !== "GET") {
+      // form POSTs (and any other non-GET navigation) would send data to the site: never allowed
+      if (stats.blocked.length < 50) stats.blocked.push({ url: req.url().split("?")[0]!.slice(0, 200), reason: "non-GET navigation (form submission)" });
+      return route.abort("blockedbyclient");
+    }
     const d = await decide(req.url(), isNav, opts);
     if ("fixture" in d) return fixtureResponse(route, d.fixture);
     if (!d.allow) {

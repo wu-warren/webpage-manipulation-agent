@@ -21,6 +21,7 @@ Environment: local Chromium, fixtures served on a virtual host, 2026-12-03.
 | `…21-47-35…-mock-baseline` | MOCK scripted (not an LLM) | held-out H01–H12 | 6/12 | Pipeline baseline |
 | `…21-49-19…-mock-postfix` | MOCK | held-out | 11/12 | After fixes (below). **No longer held-out.** |
 | `…21-53-47…-mock-postfix2` | MOCK | held-out | 11/12 | Rerun after the hidden-text extraction fix |
+| `…01-39-52…-mock-postfix5-live-view` | MOCK | held-out | 11/12 | Regression check after the live view (form guard, navigation sync). Only H01 fails (mock phrase parsing) |
 | Parley real-model run | MIT Parley | held-out + blind (20) | **not run** | Blocked: Parley base URL, protocol and model not configured |
 
 **Mock results are not end-to-end evidence.** They show that the tools, verification, rollback and loop work when the plan is correct. They say nothing about how well an LLM plans.
@@ -56,6 +57,11 @@ Bugs found by red-team tests and code review, all fixed with regression tests:
 | Stale or forged refs | Reload, or pass `body`, `#main`, `e_zzzz_1` | Schema rejects non-ref strings. Runtime returns `stale_ref` / `unknown_ref`. |
 | Re-rendering page | `heldout/rerender.html` | Detected by the end-of-run `step_status` check; no silent stale success |
 | Malicious recipe import | Duplicate YAML keys, `!!js/function`, aliases, unknown tools, path escape links | Rejected or dropped (unit and service tests) |
+| Live view: type a password or card number | Open the "live view input rules" fixture, click the password or card field, type | Keys are not delivered; the view shows "Typing into password fields is blocked" (browser test) |
+| Live view: submit a form | Same fixture: type a message, press Enter or click "Send message" | Page does not navigate; the page's own submit handler never runs (browser test). A GET site search still works |
+| Live view: leave the allowlist | Same fixture: click "Outside link" (local allowlist) | Navigation aborted; original page reloaded with a notice (browser test) |
+| Live view: drive the page during a run | Click in the view while the agent runs | 409 busy; the UI says input is paused (browser test) |
+| Live view: forged input | POST `…/input` with a foreign `Origin`, `{"t":"key","key":"Control+a"}`, `{"t":"click","selector":"#x"}` or 61 events | 403 `bad_origin` / 400 invalid (prod-build smoke, browser test) |
 
 ## How to run
 
