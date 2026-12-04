@@ -21,6 +21,11 @@ describe("styleMatches (requested vs computed CSS)", () => {
     expect(styleMatches("font-family", "system-ui", "system-ui, -apple-system, sans-serif", 16)).toBe(true);
     expect(styleMatches("font-family", "Georgia", "system-ui, sans-serif", 16)).toBe(false);
   });
+  it("resolves em letter- and word-spacing against the font size (readability presets)", () => {
+    expect(styleMatches("letter-spacing", "0.05em", "1px", 20)).toBe(true);
+    expect(styleMatches("word-spacing", "0.16em", "3.2px", 20)).toBe(true);
+    expect(styleMatches("word-spacing", "0.16em", "0px", 20)).toBe(false);
+  });
   it("maps named font weights", () => {
     expect(styleMatches("font-weight", "bold", "700", 16)).toBe(true);
   });

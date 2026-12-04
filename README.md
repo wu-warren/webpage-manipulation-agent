@@ -399,6 +399,7 @@ Key design decisions:
   - Free-text labels that look like prices or discounts are rejected.
 - **Verify, don't trust.**
   - Every mutating tool is followed by deterministic DOM assertions: hidden/visible, computed style, exact label text, text and link fingerprints unchanged, permutation, an independent re-extraction and recompute for `sorted_by_unit_price`, table cells equal to the dataset, and main content visible and unchanged.
+  - Layout guard: after `set_styles`, `add_css` and `readability`, `text_not_clipped` compares main-content text blocks with a snapshot taken just before the step. A step that newly cuts text off at an `overflow` container or the viewport edge is rolled back.
   - If any assertion fails, the step is rolled back and the model gets the error (at most 2 repairs).
   - Exception: `reduce_motion` is never rolled back (restarting motion would hurt the user who asked to stop it). A failed motion check keeps the changes, marks the step unverified, returns `stillMoving`, and the run ends `partial`.
   - The run's final status comes from these outcomes, not from the model's opinion.
@@ -436,7 +437,8 @@ All routes check ownership via the signed cookie (404 for missing or foreign ses
 | `calculate_unit_prices` | Integer micro-unit prices. Mass→g, volume→ml, count. Multipacks. Rejects ranges, zero values, conflicting quantities, oz vs fl oz mismatches and mixed currencies. Sorts by unrounded value. |
 | `compare_unit_prices` | **Composite, preferred.** Extract → compute → labels (or comparison table) → optional best-value sort, in one verified call. There is no model round-trip between extraction and mutation, so pages that re-render have no window to invalidate refs. It also means fewer tool calls and less cost. |
 | `hide_elements` | `display:none` on any element. Reversible. |
-| `set_styles` | Any CSS property/value as inline style (`!important` by default). Reversible. |
+| `set_styles` | Any CSS property/value as inline style (`!important` by default). Reversible. Rolled back if it newly clips main-content text. |
+| `readability` | Presets `dyslexia`, `low_vision`, `plain` (each value can be overridden). One scoped `<style>` restyles text blocks only (font, size, line/letter/word spacing, line length capped on the paragraphs, optional colors); layout containers are not touched. Verified: computed styles on sample paragraphs, contrast when colors change, no newly clipped text. Blocks in narrow widgets that would be cut off are left unchanged and reported. Undo removes the style and scope attribute. |
 | `add_labels` | `{calcId}` for computed labels, or any free text. Created with `textContent`. |
 | `replace_text` | Find (literal; whitespace, quote and dash variants match) or regex → replace, across inline tags, page-wide or within a ref. Journaled per text node. |
 | `set_text` / `set_html` | Replace an element's children with text / parsed HTML (scripts inside don't run). Reversible. |
@@ -446,6 +448,7 @@ All routes check ownership via the signed cookie (404 for missing or foreign ses
 | `set_attributes` | Set or remove any attributes. Reversible. |
 | `add_css` | Page-wide `<style>` element. Reversible. |
 | `reduce_motion` | Optional scope `ref`. Freezes CSS/script animations in place (finite ones such as fades jump to their end state), pauses videos and keeps them paused, shows animated GIF/WebP/APNG images as a still frame on an agent canvas (the image is hidden, never blanked), pauses SVG SMIL and marquees, pins rotating placeholder text, and keeps freezing content added later. Checks DOM counts plus 4 screenshots ~0.5 s apart and names regions that still change; reports what it cannot stop (iframes, script-drawn canvases, CSS background GIFs). Not rolled back on a failed check. Reversible. |
+| `add_css` | Page-wide `<style>` element. Reversible. Rolled back if it newly clips main-content text. |
 | `read_text` | Page or element `innerText`, paged by offset/limit. |
 | `run_script` | Arbitrary JavaScript in the page (20 s timeout, result JSON returned). **Not undoable.** |
 | `click`, `type_text`, `press_key`, `scroll`, `wait` | Real Playwright input on an element ref. Navigation clears the run's journal (old document is gone). **Not undoable.** |
@@ -453,7 +456,7 @@ All routes check ownership via the signed cookie (404 for missing or foreign ses
 | `reorder_group` | Complete permutation of the same parent's items only; moves the original nodes (listeners kept) |
 | `filter_group` | Reversible hide of non-matching items; unknown values never match numeric filters |
 | `render_table` | Built from a dataset with `textContent` and validated http(s) links. Optional sort, filter and unit-price column. `hideOriginal` is optional. |
-| `verify` | Model-requested independent assertions (see above) |
+| `verify` | Model-requested independent assertions (see above), including `text_not_clipped` (compared with the run's start) |
 | `undo_last_step` | Reverts the latest step of this run (repair) |
 | `finish` | `done`, `needs_clarification` (one question) or `cannot_do` |
 

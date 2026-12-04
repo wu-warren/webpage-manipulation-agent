@@ -46,6 +46,17 @@ class ToolError extends Error {
 
 const GEN_ATTR = "data-wma-generated";
 const HIDDEN_ATTR = "data-wma-hidden";
+/** Scope marker set on the readability root; its value is the step id the generated stylesheet targets. */
+const SCOPE_ATTR = "data-wma-readability";
+/** Marks text blocks the readability step leaves unchanged because bigger text would be cut off there. */
+const RX_ATTR = "data-wma-rx";
+/** Text blocks measured by the clipping guard and restyled by readability. */
+const TEXT_BLOCK_SEL = "p, li, dd, dt, blockquote, figcaption, td, th, h1, h2, h3, h4, h5, h6";
+const READ_COLORS: Record<string, { text: string; bg: string; link: string }> = {
+  soft: { text: "#1f1f1f", bg: "#fbf7ec", link: "#0b4f9c" },
+  high_contrast: { text: "#000000", bg: "#ffffff", link: "#0000cc" },
+  dark: { text: "#f2f2f2", bg: "#121212", link: "#9ec5ff" },
+};
 const MAX_WALK = 20000;
 const TEXT_CAP = 500;
 
@@ -1525,6 +1536,149 @@ function install(key: string): boolean {
       watching: "content added later is frozen too while this change is applied; undo restores everything",
     } as Json;
   }
+  // ---------- clipped-text measurement ----------
+  /** Visually hidden helper text (display/visibility hidden, sr-only 1px boxes, clip/clip-path) is not reading text. */
+  function helperHidden(from: Element, block: Element, cache: Map<Element, boolean>): boolean {
+    for (let c: Element | null = from; c; c = c.parentElement) {
+      let h = cache.get(c);
+      if (h === undefined) {
+        const he = c as HTMLElement;
+        const cs = getComputedStyle(c);
+        h = (typeof he.checkVisibility === "function" && !he.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) || cs.clipPath !== "none" || (!!cs.clip && cs.clip !== "auto");
+        if (!h && cs.overflowX !== "visible") {
+          const r = c.getBoundingClientRect();
+          h = r.width <= 2 || r.height <= 2;
+        }
+        cache.set(c, h);
+      }
+      if (h) return true;
+      if (c === block) return false;
+    }
+    return false;
+  }
+  /** Horizontal extent (viewport px) of the text a block owns: its text nodes not inside a nested text block. */
+  function textExtent(block: Element, cache: Map<Element, boolean>): { l: number; r: number } | null {
+    let l = Infinity, r = -Infinity, n = 0, seen = 0;
+    const range = document.createRange();
+    const tw = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    let node: Node | null;
+    while ((node = tw.nextNode()) && ++seen <= 400) {
+      const v = node.nodeValue;
+      if (!v || !v.trim()) continue;
+      const p = node.parentElement;
+      if (!p || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(p.tagName) || isGenerated(p)) continue;
+      if (p !== block && p.closest(TEXT_BLOCK_SEL) !== block) continue;
+      if (helperHidden(p, block, cache)) continue;
+      range.selectNodeContents(node);
+      for (const rc of Array.from(range.getClientRects())) {
+        if (rc.width < 1 || rc.height < 1) continue;
+        l = Math.min(l, rc.left);
+        r = Math.max(r, rc.right);
+        n++;
+      }
+    }
+    return n ? { l, r } : null;
+  }
+  /**
+   * For up to `cap` visible text blocks under root: is part of the block's text cut off by an ancestor that clips
+   * horizontally (overflow-x hidden/clip/auto/scroll) or by the viewport's left/right edge? Blocks whose text is
+   * entirely outside (carousel slides, off-canvas menus) count as offscreen, not clipped. Scrollable containers
+   * around tables and code are a normal pattern and are ignored for cells inside them.
+   */
+  function measureClipping(root: Element, known: Set<string>, cap: number) {
+    const cw = document.documentElement.clientWidth;
+    const sx = window.scrollX;
+    const boxes = new Map<Element, { l: number; r: number; scroll: boolean } | null>();
+    const hiddenCache = new Map<Element, boolean>();
+    const boxOf = (el: Element) => {
+      if (boxes.has(el)) return boxes.get(el)!;
+      let v: { l: number; r: number; scroll: boolean } | null = null;
+      const ox = getComputedStyle(el).overflowX;
+      if (ox !== "visible") {
+        const rc = el.getBoundingClientRect();
+        const he = el as HTMLElement;
+        const l = rc.left + (he.clientLeft || 0);
+        v = { l, r: l + (he.clientWidth || rc.width), scroll: ox === "auto" || ox === "scroll" };
+      }
+      boxes.set(el, v);
+      return v;
+    };
+    const candidates = root.matches(TEXT_BLOCK_SEL) ? [root, ...Array.from(root.querySelectorAll(TEXT_BLOCK_SEL))] : Array.from(root.querySelectorAll(TEXT_BLOCK_SEL));
+    const clippedRefs: string[] = [];
+    const details: Json[] = [];
+    let sampled = 0, scanned = 0, offscreen = 0, fresh = 0, truncated = false;
+    for (const b of candidates) {
+      if (sampled >= cap || ++scanned > 4000) {
+        truncated = true;
+        break;
+      }
+      if (isGenerated(b) || !isVisible(b)) continue;
+      const ext = textExtent(b, hiddenCache);
+      if (!ext) continue;
+      sampled++;
+      const tol = 2 + Math.max(0, parseFloat(getComputedStyle(b).letterSpacing) || 0);
+      let worst: { hidden: number; by: string } | null = null;
+      let fully = false;
+      const check = (L: number, R: number, by: string) => {
+        const hidden = Math.max(0, ext.r - R, L - ext.l);
+        if (hidden <= tol) return;
+        if (Math.min(ext.r, R) - Math.max(ext.l, L) <= tol) fully = true;
+        else if (!worst || hidden > worst.hidden) worst = { hidden, by };
+      };
+      check(-sx, cw - sx, "viewport edge");
+      const inTable = !!b.closest("table, pre");
+      for (let a: Element | null = b; a && a !== document.body && a !== document.documentElement; a = a.parentElement) {
+        const box = boxOf(a);
+        if (!box || (box.scroll && inTable)) continue;
+        check(box.l, box.r, shortDesc(a));
+      }
+      if (fully) offscreen++;
+      else if (worst) {
+        const ref = refFor(b)!;
+        clippedRefs.push(ref);
+        if (!known.has(ref)) {
+          fresh++;
+          const w = worst as { hidden: number; by: string };
+          if (details.length < 20) details.push({ ref, tag: b.tagName.toLowerCase(), text: visibleText(b, 60), hiddenPx: Math.round(w.hidden), by: w.by });
+        }
+      }
+    }
+    const de = document.documentElement;
+    return { scopeRef: refFor(root), sampled, truncated, clippedCount: clippedRefs.length, clippedRefs, newCount: fresh, newClipped: details, offscreen, docOverflowX: Math.max(0, de.scrollWidth - de.clientWidth) };
+  }
+  /** Nearest ancestor (self included, below `stop`) that clips horizontally, or null. */
+  function clipContainer(el: Element, stop: Element): Element | null {
+    for (let a: Element | null = el; a && a !== stop && a !== document.body; a = a.parentElement) {
+      if (getComputedStyle(a).overflowX !== "visible") return a;
+    }
+    return null;
+  }
+  /** Selectors of the readability stylesheet for one step: text blocks in the scope, minus page chrome and excluded blocks. */
+  function readSelectors(stepId: string) {
+    const scope = `[${SCOPE_ATTR}="${stepId}"]`;
+    const keep = `:not(${scope} :is(nav, aside, footer, form, button, [role=navigation], [role=complementary], [role=contentinfo]) *):not([${RX_ATTR}])`;
+    const BLOCKS = "p, li, dd, dt, blockquote, figcaption, td, th";
+    const PROSE = "p, li, dd, blockquote, figcaption";
+    const HEADS = ["h1", "h2", "h3", "h4", "h5", "h6"];
+    return { scope, keep, BLOCKS, PROSE, HEADS, styledSel: `${scope} :is(${BLOCKS}, ${HEADS.join(", ")})${keep}` };
+  }
+  const fontList = (s: string) =>
+    String(s)
+      .split(",")
+      .map((f) => f.trim().replace(/[^A-Za-z0-9 -]/g, ""))
+      .filter(Boolean)
+      .slice(0, 6)
+      .map((f) => (/^(serif|sans-serif|monospace|system-ui|cursive|ui-sans-serif|ui-serif)$/i.test(f) ? f.toLowerCase() : `"${f}"`))
+      .join(", ");
+  const bounded = (v: unknown, lo: number, hi: number, dflt: number) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt;
+  };
+  const median = (xs: number[]) => {
+    if (!xs.length) return null;
+    const s = xs.slice().sort((x, y) => x - y);
+    return s[Math.floor(s.length / 2)]!;
+  };
 
   // ---------- tools ----------
   // ---------- ad / popup blocking ----------
@@ -1812,6 +1966,122 @@ function install(key: string): boolean {
       }
       commit(step);
       return { stepId: step.id, styled: els.length, rejected: unapplied, contrastAfter: els.slice(0, 5).map((el) => Math.round(contrast(el) * 100) / 100) };
+    },
+
+    readability: (a) => {
+      // One generated stylesheet scoped to the root by a journaled attribute. Rules target text blocks only;
+      // layout containers keep their widths, margins and positions. Line length is capped on the paragraphs.
+      let root: Element = a.ref ? resolve(a.ref) : mainContent() || document.body;
+      if (root === document.documentElement) root = document.body;
+      const fam = fontList(String(a.fontFamily || "")) || "sans-serif";
+      const requested = bounded(a.fontSize, 12, 40, 18);
+      const lh = bounded(a.lineHeight, 1, 3, 1.6);
+      const ls = bounded(a.letterSpacing, 0, 0.3, 0);
+      const ws = bounded(a.wordSpacing, 0, 0.6, 0);
+      const mll = a.maxLineLength == null ? null : Math.round(bounded(a.maxLineLength, 30, 120, 70));
+      const colors = Object.prototype.hasOwnProperty.call(READ_COLORS, String(a.colors)) ? READ_COLORS[String(a.colors)]! : null;
+      const step = newStep(a.txId, "readability");
+      const { scope, keep, BLOCKS, PROSE, HEADS, styledSel } = readSelectors(step.id);
+      const sizeOf = (sel: string) =>
+        median(
+          Array.from(document.querySelectorAll(sel))
+            .filter((el) => !isGenerated(el) && isVisible(el))
+            .slice(0, 60)
+            .map((el) => parseFloat(getComputedStyle(el).fontSize))
+            .filter((n) => Number.isFinite(n) && n > 0),
+        );
+      let bodyPx = requested;
+      const headingSizes: Record<string, number> = {};
+      let styled = 0;
+      withMutation(() => {
+        setAttr(step, root, SCOPE_ATTR, step.id);
+        // Sizes before the change: preset sizes never shrink text, and headings scale with the body text.
+        const curBody = sizeOf(`${scope} p${keep}`) ?? sizeOf(`${scope} :is(${BLOCKS})${keep}`);
+        if (a.growOnly === true && curBody && curBody > bodyPx) bodyPx = Math.round(curBody * 2) / 2;
+        const scale = curBody ? bodyPx / curBody : 1;
+        if (scale > 1.01) {
+          for (const h of HEADS) {
+            const c = sizeOf(`${scope} ${h}${keep}`);
+            if (c) headingSizes[h] = Math.round(Math.min(72, c * scale));
+          }
+        }
+        const rules = [
+          `${scope} :is(${BLOCKS})${keep} { font-family: ${fam} !important; font-size: ${bodyPx}px !important; line-height: ${lh} !important; letter-spacing: ${ls}em !important; word-spacing: ${ws}em !important; overflow-wrap: break-word !important; }`,
+          `${scope} :is(${PROSE})${keep} { text-align: start !important;${mll ? ` max-width: ${mll}ch !important;` : ""} }`,
+          `${scope} :is(${HEADS.join(", ")})${keep} { font-family: ${fam} !important; line-height: 1.3 !important; letter-spacing: ${ls}em !important; word-spacing: ${ws}em !important; overflow-wrap: break-word !important; }`,
+          ...Object.entries(headingSizes).map(([h, px]) => `${scope} ${h}${keep} { font-size: ${px}px !important; }`),
+          `${scope} :is(${BLOCKS}, ${HEADS.join(", ")})${keep} :is(a, span, em, strong, b, i, u, mark, abbr, cite, q, small, time, sup, sub, font) { font-family: inherit !important; letter-spacing: inherit !important; word-spacing: inherit !important; }`,
+        ];
+        if (colors) {
+          const chrome = "nav, aside, footer, form, [role=navigation], [role=complementary], [role=contentinfo]";
+          rules.push(
+            // root and the containers holding the text get the same background (color only, no geometry), so
+            // the reading area is one even surface instead of stripes behind each paragraph
+            `${scope}, ${scope} :is(div, section, article, main, header, figure, ul, ol, dl, table, tbody, thead, tr):not(${chrome}):not(${scope} :is(${chrome}) *):has(p, li, dd, blockquote, figcaption, h1, h2, h3, h4, h5, h6) { background-color: ${colors.bg} !important; }`,
+            // the block's own background too, so text in a differently coloured widget keeps its contrast
+            `${scope} :is(${BLOCKS}, ${HEADS.join(", ")})${keep} { color: ${colors.text} !important; background-color: ${colors.bg} !important; }`,
+            `${scope} :is(${BLOCKS}, ${HEADS.join(", ")})${keep} :is(span, em, strong, b, i, u, abbr, cite, q, small, time, font) { color: inherit !important; }`,
+            `${scope} :is(${BLOCKS}, ${HEADS.join(", ")})${keep} a { color: ${colors.link} !important; text-decoration: underline !important; }`,
+          );
+        }
+        styled = document.querySelectorAll(styledSel).length;
+        if (!styled) return;
+        const st = document.createElement("style");
+        st.setAttribute(GEN_ATTR, "readability");
+        st.setAttribute("data-wma-step", step.id);
+        st.textContent = rules.join("\n");
+        (document.head || document.documentElement).appendChild(st);
+        step.patches.push({ kind: "insert", node: st });
+      });
+      if (!styled) {
+        withMutation(() => undoStep(step));
+        throw new ToolError("nothing_to_style", "No paragraphs, list items, table cells or headings inside that element; pass a larger ref or omit ref for the main content");
+      }
+      commit(step);
+      const pick = (sel: string, minLen: number) => Array.from(document.querySelectorAll(sel)).filter((el) => isVisible(el) && sourceText(el).length >= minLen).slice(0, 4);
+      let samples = pick(`${scope} p${keep}`, 40);
+      if (!samples.length) samples = pick(`${scope} :is(${BLOCKS})${keep}`, 1);
+      return {
+        stepId: step.id,
+        scopeRef: refFor(root),
+        scope: shortDesc(root),
+        styledBlocks: styled,
+        sampleRefs: samples.map((el) => refFor(el)),
+        applied: { fontFamily: fam, fontSize: bodyPx, lineHeight: lh, letterSpacing: ls, wordSpacing: ws, maxLineLength: mll, colors: colors ? String(a.colors) : "keep", textColor: colors ? colors.text : null, headingSizes },
+      };
+    },
+
+    readability_exclude: (a) => {
+      // Repair pass called by the server when bigger text would be cut off: leave those blocks (or the whole
+      // narrow widget that clips them) unchanged. The patches join the readability step, so undo stays exact.
+      const step = steps.find((s) => s.id === a.stepId);
+      if (!step || step.tool !== "readability" || step.status !== "applied") throw new ToolError("unknown_step", "readability step not found");
+      const scopePatch = step.patches.find((p) => p.kind === "attr" && p.name === SCOPE_ATTR) as { el: Element } | undefined;
+      if (!scopePatch || !scopePatch.el.isConnected) throw new ToolError("stale_ref", "readability scope is gone");
+      const root = scopePatch.el;
+      const rootLen = Math.max(1, sourceText(root).length);
+      const targets = new Set<Element>();
+      for (const ref of (a.refs as string[]).slice(0, 300)) {
+        let el: Element;
+        try {
+          el = resolve(ref);
+        } catch {
+          continue;
+        }
+        if (!root.contains(el)) continue;
+        targets.add(el);
+        const box = clipContainer(el, root);
+        if (box && sourceText(box).length < 0.5 * rootLen) for (const x of Array.from(box.querySelectorAll(TEXT_BLOCK_SEL)).slice(0, 200)) targets.add(x);
+      }
+      let excluded = 0;
+      withMutation(() => {
+        for (const el of targets) {
+          if (el.hasAttribute(RX_ATTR)) continue;
+          setAttr(step, el, RX_ATTR, "1");
+          excluded++;
+        }
+      });
+      return { excluded, refs: Array.from(targets).slice(0, 300).map((el) => refFor(el)), styledBlocks: document.querySelectorAll(readSelectors(step.id).styledSel).length };
     },
 
     add_labels: (a) => {
@@ -2294,6 +2564,10 @@ function install(key: string): boolean {
               const box = target.closest("iframe, canvas, video, img, svg, picture") ?? target;
               out.push({ ok: true, frozenImageFrame: !!img, ref: refFor(box), tag: box.tagName.toLowerCase(), desc: shortDesc(box), text: visibleText(box, 60) });
             }
+          } else if (q.type === "text_clipping") {
+            const root = q.ref ? resolve(q.ref) : mainContent() || document.body;
+            const known = new Set<string>(Array.isArray(q.known) ? (q.known as unknown[]).slice(0, 1000).map(String) : []);
+            out.push({ ok: true, ...measureClipping(root, known, Math.max(1, Math.min(Number(q.cap) || 300, 300))) });
           } else out.push({ ok: false, error: "unknown query" });
         } catch (e) {
           out.push({ ok: false, error: (e as ToolError).code || "error", message: String((e as Error).message).slice(0, 200) });

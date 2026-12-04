@@ -40,7 +40,7 @@ function intentOf(run: ExportRun): string | null {
   if (tools.has("add_summary")) return "summary";
   if (tools.has("render_table")) return "table";
   if (tools.has("filter_group")) return "filter";
-  if (tools.has("set_styles")) return "readability";
+  if (tools.has("readability") || tools.has("set_styles")) return "readability";
   if (tools.has("hide_elements")) return "cleanup";
   return null;
 }

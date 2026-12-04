@@ -52,7 +52,7 @@ export function styleMatches(property: string, expected: string, actual: string 
     return n(actual) === n(expected);
   }
 
-  if (["font-size", "line-height", "max-width", "letter-spacing"].includes(property)) {
+  if (["font-size", "line-height", "max-width", "letter-spacing", "word-spacing"].includes(property)) {
     // font-size in em/% is relative to the parent, which we don't observe; accept only absolute units there.
     const base = property === "font-size" ? null : fontSizePx;
     const a = toPx(actual, null);

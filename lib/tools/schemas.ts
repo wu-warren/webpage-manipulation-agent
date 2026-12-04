@@ -32,6 +32,7 @@ const Assertion = z.discriminatedUnion("type", [
   z.object({ type: z.literal("table_rows"), tableRef: Ref, expected: z.number().int().min(0).max(300) }),
   z.object({ type: z.literal("protected_visible") }),
   z.object({ type: z.literal("motion_stopped"), ref: Ref.optional() }),
+  z.object({ type: z.literal("text_not_clipped") }).describe("no main-content text newly cut off by an overflow-clipping container or the viewport edge since this run started"),
 ]);
 export type AssertionT = z.infer<typeof Assertion>;
 
@@ -71,6 +72,19 @@ export const TOOL_SCHEMAS = {
     .strict(),
   hide_elements: z.object({ refs: z.array(Ref).min(1).max(500), reason: z.string().max(300).optional() }).strict(),
   set_styles: z.object({ refs: z.array(Ref).min(1).max(500), styles: Styles, important: z.boolean().optional().describe("default true (uses !important)") }).strict(),
+  readability: z
+    .object({
+      preset: z.enum(["dyslexia", "low_vision", "plain"]).optional().describe("default plain; the other arguments override the preset's values"),
+      ref: Ref.optional().describe("element whose text to restyle; default the page's main content"),
+      fontFamily: z.string().regex(/^[A-Za-z0-9 ,-]{1,120}$/, "comma-separated font names (letters, digits, spaces, hyphens)").optional(),
+      fontSize: z.number().min(12).max(40).optional().describe("body text size in px"),
+      lineHeight: z.number().min(1).max(3).optional().describe("unitless, e.g. 1.7"),
+      letterSpacing: z.number().min(0).max(0.3).optional().describe("in em, e.g. 0.05"),
+      wordSpacing: z.number().min(0).max(0.6).optional().describe("in em, e.g. 0.16"),
+      maxLineLength: z.number().int().min(30).max(120).optional().describe("max characters per line of paragraphs (ch)"),
+      colors: z.enum(["keep", "soft", "high_contrast", "dark"]).optional().describe("soft = dark text on cream, high_contrast = black on white, dark = light text on near-black"),
+    })
+    .strict(),
   replace_text: z
     .object({
       find: z.string().min(1).max(5000).describe("exact text as shown on the page (whitespace/quote/dash variants match), or a JS regex source if regex=true"),
@@ -158,7 +172,7 @@ export const TOOL_SCHEMAS = {
 export type ToolName = keyof typeof TOOL_SCHEMAS;
 export const TOOL_NAMES = Object.keys(TOOL_SCHEMAS) as ToolName[];
 export const MUTATING: ReadonlySet<ToolName> = new Set([
-  "compare_unit_prices", "hide_elements", "set_styles", "add_labels", "reorder_group", "filter_group", "render_table",
+  "compare_unit_prices", "hide_elements", "set_styles", "readability", "add_labels", "reorder_group", "filter_group", "render_table",
   "replace_text", "convert_recipe_units", "block_ads", "set_text", "set_html", "insert_html", "add_summary", "remove_elements", "set_attributes", "add_css", "reduce_motion", "run_script",
   "click", "type_text", "press_key", "navigate", "go_back", "go_forward", "reload",
 ]);
@@ -175,7 +189,9 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   compare_unit_prices:
     "One-shot unit-price comparison for a product group: extracts title/price/quantity/link, computes unit prices deterministically, adds computed labels (or a comparison table) and optionally sorts best value first — all verified. Preferred over calling the individual steps.",
   hide_elements: "Hide elements with display:none (reversible).",
-  set_styles: "Set any inline CSS properties on elements (kebab-case names, any valid values). Reversible.",
+  set_styles: "Set any inline CSS properties on elements (kebab-case names, any valid values). Reversible. Rolled back if it newly cuts off main-content text.",
+  readability:
+    "Make text easier to read without touching the layout (use for dyslexia, low vision, 'easier to read', 'bigger text', 'shorter lines'). Adds one reversible stylesheet that restyles only text blocks (p, li, dd, blockquote, figcaption, table cells, headings) inside ref (default: main content), not ref itself; line length is limited on the paragraphs themselves. Presets: dyslexia = Verdana-style sans-serif, 20px, line-height 1.7, letter/word spacing, ~65-character lines, left-aligned, dark text on cream; low_vision = 24px, black on white; plain = 18px sans-serif. Explicit arguments override the preset. Verified: styles applied, contrast, and no text newly cut off (widgets that cannot fit bigger text are left unchanged and reported).",
   add_labels: "Add visible agent-marked badge labels to elements. Use {calcId} for computed unit prices.",
   block_ads: "Remove ads and popups in one call: hides known ad-network slots (Google/DFP, Taboola, Outbrain...), ad-sized iframes, modal dialogs, newsletter/cookie/signup popups with close buttons, full-screen overlays and backdrops; re-enables page scrolling; and keeps blocking popups that appear later. Never hides main content, header or navigation. Reversible with one undo. ALWAYS use this for requests to remove ads, popups, banners or overlays.",
   convert_recipe_units: "Convert recipe measurements deterministically (and optionally scale). Knows ingredient densities: dry ingredients (flour, sugar, baking soda, salt, butter...) become grams in metric and cups/spoons in US; liquids become ml or cups; oven temperatures become °C/°F. Converts EVERY measure in a line (method sentences too) and, when scaling, also scales counted items like '2 large eggs'. Keeps the original measure in parentheses. Only yield lines ('Makes 12', 'Serves 4') need replace_text. Pass the lines exactly as on the page; it edits them in place (reversible) and reports each conversion. ALWAYS use this for recipe unit conversion or scaling instead of computing numbers yourself.",
@@ -187,7 +203,7 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
     "Add a summary / TL;DR / key-points box at the top of the article body. text = plain text you wrote from the page's own content (read_text first); one paragraph per line, lines starting with '- ' become bullets. Placed in normal page flow (never beside the title), layout-checked, marked as generated, verified and undoable. anchorRef optional (inserted before it).",
   remove_elements: "Delete elements from the DOM entirely (unlike hide). Reversible.",
   set_attributes: "Set or remove attributes (href, src, alt, class, id, title, contenteditable, aria-*, data-*...). null removes. Reversible.",
-  add_css: "Add a page-wide stylesheet (selectors, :hover, @media, dark mode, fonts, layout). Best for sweeping visual changes. Reversible.",
+  add_css: "Add a page-wide stylesheet (selectors, :hover, @media, dark mode, fonts, layout). Best for sweeping visual changes. Reversible. Rolled back if it newly cuts off main-content text.",
   reduce_motion:
     "Stop motion for photosensitive/vestibular users: freezes CSS and script animations, pauses videos (and keeps them paused), shows animated GIF/WebP images as a still frame (content stays visible), pauses SVG animations and marquees, and keeps freezing content the page adds later. Then checks the DOM and compares screenshots; returns what still moves (iframes, script-drawn canvases, CSS background GIFs) instead of rolling back. Reversible.",
   read_text: "Read the page's (or an element's) visible text in chunks. Use it to see the actual wording before editing, summarizing or translating.",
@@ -204,7 +220,7 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   reorder_group: "Reorder the actual items of a group (keeps original nodes). Use calcId to sort by unit price (unrankable items go last) or datasetId+sortBy for a field. Refused if the sort field could not be read for most items: re-extract it first.",
   filter_group: "Show only matching items of a group, hiding others reversibly. Use datasetId+where for data-driven filters; for a word that appears on the items (e.g. a 'vegetarian' tag) use where {field:'_text', op:'contains'}.",
   render_table: "Insert an agent-generated table built from a dataset (safe text + validated links) before/after an anchor. Optional sort, filter and unit-price column. Item links are carried over automatically. Refused if a column is unknown for every row or the sort field is unread for most rows: re-extract with a better hint, or leave the column out and say so.",
-  verify: "Independently re-check the live DOM: hidden/visible, removed, style, text_count, labels_present, sorted_by_unit_price, source_unchanged, table_rows, protected_visible, motion_stopped (DOM counts + screenshots).",
+  verify: "Independently re-check the live DOM: hidden/visible, removed, style, text_count, labels_present, sorted_by_unit_price, source_unchanged, table_rows, protected_visible, text_not_clipped, motion_stopped (DOM counts + screenshots).",
   undo_last_step: "Revert the most recent change made in this run (use when a result is wrong).",
   finish: "End the run. outcome=done after the change is made; needs_clarification to ask ONE question; cannot_do only if it is technically impossible.",
 };
