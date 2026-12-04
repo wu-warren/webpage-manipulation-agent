@@ -22,7 +22,7 @@ Environment: local Chromium, fixtures served on a virtual host, 2026-12-03.
 | `…21-49-19…-mock-postfix` | MOCK | held-out | 11/12 | After fixes (below). **No longer held-out.** |
 | `…21-53-47…-mock-postfix2` | MOCK | held-out | 11/12 | Rerun after the hidden-text extraction fix |
 | `…01-39-52…-mock-postfix5-live-view` | MOCK | held-out | 11/12 | Regression check after the live view (form guard, navigation sync). Only H01 fails (mock phrase parsing) |
-| Parley real-model run | MIT Parley | held-out + blind (20) | **not run** | Blocked: Parley base URL, protocol and model not configured |
+| Parley real-model run | MIT Parley | held-out + blind (20) | **not run yet** | Parley is configured and verified live; the eval itself has not been run. |
 
 **Mock results are not end-to-end evidence.** They show that the tools, verification, rollback and loop work when the plan is correct. They say nothing about how well an LLM plans.
 

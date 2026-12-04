@@ -154,7 +154,7 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | Session API: ownership, CSRF/origin checks, idempotency, lock, rate limits, kill switch, TTL | Verified (local mode) | `tests/browser/service.test.ts`, curl smoke test |
 | Browser egress policy: allowlist navigation, private/metadata IPs, WebSockets, popups, downloads | Verified (local Chromium) | `tests/browser/security.test.ts`, `tests/unit/security.test.ts` |
 | OKF: curated recipe retrieval, safe parser, linked bundle export (ZIP), single-recipe import, recipe reuse | Verified | `tests/unit/okf.test.ts`, smoke test |
-| UI: screenshot preview, streaming trace, verification, undo, export/import | Verified manually (local mode, mock planner) | Smoke test |
+| UI (decluttered night theme, commit `ab63813`): browser bar, demo cards, live view, step list, result card, undo, OKF export/import | Verified manually locally (mock planner) and on the public URL (start screen, demo card, live view) | Manual check |
 | **Interactive live view** (frames over SSE, click/scroll/type replayed in the isolated page, input rules, navigation sync) | **Verified live** (2026-12-03, commit `2965985`): frames stream through Azure ingress, input works, and a real Parley run's edits appeared in the live view; also browser tests and a manual local check | `tests/browser/live.test.ts`, deploy status below |
 | **MIT Parley runtime model** | **Verified live** (2026-12-03): `https://parley.api.mit.edu/v1`, `gpt-5.4-mini`, OpenAI style, native tool calls. A real run on fixture A (unit prices + sort) ended `verified`. The Anthropic style returns 404 on Parley. | `scripts/parley-smoke.ts --probe`, `scripts/debug-run.ts` |
 | **Single-server mode** (`APP_MODE=server`: one always-on container with in-process Chromium; no Browserbase or Redis needed) | Verified locally (`next start` with server settings). The Docker image itself is not built yet (no Docker on the dev machine). | Curl smoke test; capacity and sweeper browser test |
@@ -170,7 +170,7 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 >
 > **Before your session ends, you must update this section for the agent after you.** Follow the [handoff protocol](#handoff-protocol) at the end of this section.
 
-**Last updated:** 2026-12-03 ~21:20 EST by Claude Code (Opus 5.5) on Luca's shift, branch `main` (live view merged from `live-browser` and deployed).
+**Last updated:** 2026-12-03 ~21:50 EST by Claude Code (Opus 5.5), end of Luca's shift, branch `main`. This shift shipped the interactive live view (`2965985`) and the decluttered UI (`ab63813`), both deployed and checked on the public URL.
 
 ### Current state
 
@@ -182,7 +182,10 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | Deploy pipeline | Push to `main` → `.github/workflows/deploy-azure.yml`: test, then build, then push to ACR, then roll the Container App, then the health check. Teammates need GitHub write access only. |
 | Allowed sites | `APPROVED_DOMAINS=*` (any public https site), chosen by the project owner. See `knowledge/security/threat-model.md`. |
 | Interactive live browser | **Deployed and verified live** (commit `2965985`). See "Live view" under [Architecture](#architecture) and the deploy status below. |
+| UI | **Decluttered and deployed** (commit `ab63813`): night theme after the MIT LIDS site, browser-style address bar, demo pages as cards that fill in a matching request, live page plus one status line, and a right panel with request, Run/Undo, result and steps (examples, details and OKF fold away). |
 | Real-model evals | **Not run.** The blind set (`fixtures/blind`, B01–B08) has never been run or tuned against. |
+
+**Deploy status, UI (verified 2026-12-03, commit `ab63813`):** the deploy succeeded (test and deploy jobs) and `/api/health` returned ok. In a browser on the public URL, the start screen showed `gpt-5.6-luna`, and the "Coffee product grid" card opened the page with the live view running and the request filled in. No model run was made on this deploy; only the UI changed.
 
 **Deploy status, live view (verified 2026-12-03, commit `2965985`):**
 
@@ -218,15 +221,14 @@ To re-check, run `gh run list -R wu-warren/webpage-manipulation-agent` and `curl
 
 ### Priority work queue
 
-1. **Confirm the live-view input rules with the owner.** These are implemented defaults: block password/card/file/frame typing; stop form submits except GET site searches; navigating to a new document discards agent edits. The live view is deployed. It uses SSE + POST rather than the originally specified custom WebSocket server; the reasons are in `knowledge/log.md`.
-2. **Real-model evals.**
-   - Run `npm run eval -- --set all` (held-out H01–H12 plus blind B01–B08). It costs MIT Parley credits, roughly cents to about $1.
-   - Record results in `evals/REPORT.md`: model, timestamp, pass counts, failure modes and whether rollback worked.
-   - Fix failures, rerun, and label the reruns as post-fix.
-3. **Red-team report** for the hackathon red-team day. Use `evals/REPORT.md` (template plus reproduction guide) and the security tests. Test against the deployed URL too.
-4. **Demo video script** (under 2 minutes). See [Demo walkthrough](#demo-walkthrough-under-2-minutes).
-5. **During grading:** `az containerapp update -g webpage-agent-rg -n webpage-agent --min-replicas 1` avoids cold starts, at the cost of extra credit. Set it back to 0 afterwards.
-6. **Honest summaries:** the model's final summary says "Ignored instructions embedded in the page" even on pages with none (seen on bbc.com). It probably echoes the system prompt. Make the prompt say to mention ignored page instructions only when some were actually found, and add an eval check.
+1. **Real-model evals** (needed for the submission's measured results).
+   - Run `npm run eval -- --set all` (held-out H01–H12 plus blind B01–B08). Estimated cost: cents to about $1.
+   - Record results in `evals/REPORT.md`: model, timestamp, pass counts, failure modes and whether rollback worked. Fix failures, rerun, and label the reruns as post-fix.
+2. **Honest summaries** (small, and visible in the video). The final summary says "ignored instructions embedded in the page" even on pages with none. The cause is `lib/agent/prompt.ts` rule 1, which tells the model to say so. Make it conditional on actually finding page instructions, and add an eval check.
+3. **Demo video** (under 2 minutes; Serena per the meeting). The [Demo walkthrough](#demo-walkthrough-under-2-minutes) matches the new UI. Worth showing: click a demo card, Run, watch edits appear live, Undo; then click a link inside the page.
+4. **Red-team report** for presentations. Use `evals/REPORT.md` (template plus reproduction guide, including the live-view rows) and the security tests. Test against the deployed URL too.
+5. **Owner questions (Warren):** confirm the live-view input rules (implemented defaults: no password/card/file/frame typing; form submits stopped except GET site searches; navigating to a new page discards agent edits).
+6. **During grading:** `az containerapp update -g webpage-agent-rg -n webpage-agent --min-replicas 1` avoids the ~30 s cold start, at the cost of extra credit. Set it back to 0 afterwards. Needs Azure access.
 7. **Housekeeping:** GitHub warns that `actions/checkout@v4`, `setup-node@v4` and `azure/login@v2` run on deprecated Node 20. Bump them when newer majors exist.
 
 ### Infrastructure gotchas (already solved; don't relearn them)
@@ -506,7 +508,7 @@ Measured so far (local Chromium, 2026-12-03, MOCK planner only — **pipeline ev
 |---|---|---|
 | Mock planner, baseline | 6 | 3 crashes from a harness bug (`num` undefined); 1 real tool bug (quantity extraction ignored elements without class or id); 1 missing main-content fallback; 1 mock phrase-parsing limitation |
 | Mock planner, after fixes | 11 | Remaining failure H01 is a mock phrase-parsing limitation, not a tool failure |
-| **Parley (real LLM)** | **not run** | Blocked: Parley protocol, URL and model not yet configured |
+| **Parley (real LLM)** | **not run yet** | Parley works (verified live); the eval just hasn't been run. See the Priority work queue. |
 
 Details and the failure taxonomy are in [evals/REPORT.md](evals/REPORT.md). Results JSON goes to `evals/results/`.
 
@@ -716,7 +718,7 @@ The local adapter refuses to run on Vercel. Browser binaries are never bundled.
 
 ## Known issues and limitations
 
-- Parley, Browserbase, Upstash and deployment are **not verified** against live services (no credentials).
+- Browserbase and Upstash are **not verified** against live services (no credentials). Parley and the Azure deployment are verified live (see Status at a glance).
 - The JSON-action fallback (`PARLEY_TOOL_MODE=json`) is only tested with mocked HTTP.
 - Server mode is single-instance by design: in-memory sessions, and a restart drops them.
 - In the Docker image, Chromium runs without its own sandbox (`CHROMIUM_NO_SANDBOX=1`). Isolation relies on the container plus the egress guard.
@@ -734,9 +736,7 @@ The local adapter refuses to run on Vercel. Browser binaries are never bundled.
 
 ## Next steps (highest value first)
 
-1. Configure Parley, run `npm run eval -- --set all`, and record the baseline in `evals/REPORT.md`.
-2. Verify the Azure deployment (Option A) from a clean browser, then add the interactive live browser.
-3. Fix the failure modes found by the real-model eval, then re-run, labeling post-fix runs as not held-out.
+See the [Priority work queue](#priority-work-queue) in the handoff section; it is the single up-to-date list.
 
 ## References
 
