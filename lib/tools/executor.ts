@@ -215,9 +215,10 @@ export class ToolExecutor {
       }
 
       case "set_styles": {
+        const baseline = await this.snapshotFps(a.refs);
         const r = await this.rt<{ stepId: string; contrastAfter: number[] }>("set_styles", { refs: a.refs, styles: a.styles, txId: tx });
         if (!r.ok) return r;
-        const checks: AssertionT[] = [{ type: "protected_visible" }, { type: "source_unchanged", refs: a.refs }];
+        const checks: AssertionT[] = [{ type: "protected_visible" }, { type: "source_unchanged", refs: a.refs, baseline } as AssertionT];
         if (a.styles["font-size"]?.endsWith("px")) checks.push(...a.refs.slice(0, 10).map((ref: string) => ({ type: "style", ref, property: "font-size", equals: a.styles["font-size"] }) as AssertionT));
         return this.autoVerify(name, r.data.stepId, `styled ${a.refs.length} element(s): ${Object.keys(a.styles).join(", ")}`, checks, { contrastAfter: r.data.contrastAfter });
       }
@@ -234,9 +235,10 @@ export class ToolExecutor {
           items = a.items.map((i: { ref: string; text: string }) => ({ ref: i.ref, text: `✦ ${i.text}` }));
           checks = [];
         }
+        const baseline = await this.snapshotFps(items.map((i) => i.ref));
         const r = await this.rt<{ stepId: string }>("add_labels", { items, txId: tx });
         if (!r.ok) return r;
-        checks.push({ type: "source_unchanged", refs: items.map((i) => i.ref) }, { type: "protected_visible" });
+        checks.push({ type: "source_unchanged", refs: items.map((i) => i.ref), baseline } as AssertionT, { type: "protected_visible" });
         return this.autoVerify(name, r.data.stepId, `added ${items.length} label(s)`, checks);
       }
 
@@ -380,6 +382,17 @@ export class ToolExecutor {
   }
 
   /** Run assertions; on any failure undo the step and return an error the model can repair from. */
+  /** Fingerprints of the given refs right now; unreadable refs are omitted (the check then falls back to the original). */
+  private async snapshotFps(refs: string[]): Promise<Record<string, string | null>> {
+    const o = await this.rt<any[]>("observe", { queries: refs.map((ref) => ({ type: "element", ref })) });
+    const out: Record<string, string | null> = {};
+    refs.forEach((ref, i) => {
+      const x = o.ok ? o.data[i] : null;
+      if (x?.ok && typeof x.fpNow === "string") out[ref] = x.fpNow;
+    });
+    return out;
+  }
+
   private async autoVerify(tool: ToolName, stepId: string, summary: string, checks: AssertionT[], extra?: unknown, order?: { groupRef: string; expectedOrder: string[] }, table?: { rows: Record<string, { text: string; href?: string } | null>[]; columns: string[] }): Promise<ToolResult> {
     const results = await this.runAssertions(checks, tool, order, table);
     const failed = results.filter((r) => !r.pass);
@@ -471,7 +484,17 @@ export class ToolExecutor {
             const linksSame = ob?.ok && JSON.stringify(ob.linksNow) === JSON.stringify(ob.linksOriginal);
             push("source_unchanged(group text+links)", !!ob?.ok && ob.fpChanged === 0 && linksSame, "0 items changed, links identical", ob?.ok ? `${ob.fpChanged} changed, links ${linksSame ? "identical" : "differ"}` : ob?.error);
           } else {
-            const changed = o.data.filter((x: any) => !x.ok || x.fpNow !== x.fpOriginal).length;
+            // Internal checks may carry a pre-step baseline (not settable by the model: the
+            // zod schema strips unknown keys). Compare against it so earlier verified runs
+            // and the site's own dynamic updates don't fail a step that can't change text.
+            const baseline = (c as { baseline?: Record<string, string | null> }).baseline;
+            const refs = c.refs ?? [];
+            const changed = o.data.filter((x: any, i: number) => {
+              if (!x.ok) return true;
+              const ref = refs[i];
+              const want = baseline && ref !== undefined && ref in baseline ? baseline[ref] : x.fpOriginal;
+              return x.fpNow !== want;
+            }).length;
             push("source_unchanged(elements)", changed === 0, "original text and links unchanged", `${changed} changed`);
           }
           break;
