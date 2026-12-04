@@ -8,6 +8,7 @@ import { checkUrlSyntax, normalizeUrlInput } from "../security/urls";
 import { calculateUnitPrices, parsePrice, parseQuantity, type TargetUnit } from "./units";
 import { styleMatches } from "./style-match";
 import { convertRecipeLines } from "./recipe-units";
+import { enableNetworkAdBlock } from "../browser/guard";
 
 export interface ToolResult { ok: boolean; data?: unknown; error?: { code: string; message: string }; warnings?: string[] }
 
@@ -376,6 +377,8 @@ export class ToolExecutor {
       case "block_ads": {
         const r = await this.rt<{ stepId: string; popupsBlocked: number; adSlotsHidden: number; watching: boolean; stillVisible: number; blocked: unknown[] }>("block_ads", { watch: a.watch, txId: tx });
         if (!r.ok) return r;
+        // stop ad/popup scripts from loading at all for the rest of this browser session
+        enableNetworkAdBlock(this.page.context());
         return this.autoVerify(name, r.data.stepId, `blocked ${r.data.popupsBlocked} popup(s)/overlay(s), hid ${r.data.adSlotsHidden} ad slot(s)${r.data.watching ? ", watching for new popups" : ""}`, [{ type: "protected_visible" }], { popupsBlocked: r.data.popupsBlocked, adSlotsHidden: r.data.adSlotsHidden, stillVisible: r.data.stillVisible, blocked: r.data.blocked });
       }
 

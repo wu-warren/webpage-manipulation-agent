@@ -49,11 +49,37 @@ export const FORM_GUARD_SCRIPT = `(() => {
   }, true);
 })();`;
 
+// Network-level ad/popup blocking, switched on per browser context by block_ads. Requests to these
+// hosts (and their subdomains) are aborted, so late popups (timed "subscribe" walls, ad overlays,
+// push-notification prompts) never load at all. Page navigations are never blocked.
+const AD_HOST_SUFFIXES = [
+  "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com", "googletagservices.com",
+  "amazon-adsystem.com", "adnxs.com", "taboola.com", "outbrain.com", "criteo.com", "criteo.net", "pubmatic.com",
+  "rubiconproject.com", "openx.net", "teads.tv", "casalemedia.com", "indexww.com", "smartadserver.com", "adsrvr.org",
+  "moatads.com", "3lift.com", "sharethrough.com", "yieldmo.com", "media.net", "connatix.com", "primis.tech", "aniview.com",
+  "zephr.com", "onesignal.com", "optinmonster.com", "privy.com", "wisepops.com", "poptin.com", "justuno.com", "sumo.com",
+  "pushnami.com", "popads.net", "propellerads.com", "mgid.com", "revcontent.com", "adthrive.com", "mediavine.com",
+];
+const adBlocked = new WeakSet<BrowserContext>();
+export function enableNetworkAdBlock(context: BrowserContext) {
+  adBlocked.add(context);
+}
+export function isAdHost(rawUrl: string): boolean {
+  let host: string;
+  try {
+    host = new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return AD_HOST_SUFFIXES.some((d) => host === d || host.endsWith("." + d));
+}
+
 export async function installGuard(context: BrowserContext, opts: GuardOptions, stats: GuardStats) {
   await context.addInitScript({ content: FORM_GUARD_SCRIPT });
   await context.route("**/*", async (route) => {
     const req = route.request();
     const isNav = req.isNavigationRequest();
+    if (!isNav && adBlocked.has(context) && isAdHost(req.url())) return route.abort("blockedbyclient");
     const d = await decide(req.url(), isNav, opts);
     if ("fixture" in d) return fixtureResponse(route, d.fixture);
     if ("search" in d) {
