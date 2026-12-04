@@ -5,6 +5,7 @@ import { randomBytes } from "node:crypto";
 import { callRuntime } from "../runtime/bridge";
 import { TOOL_SCHEMAS, MUTATING, type ToolName, type AssertionT, type WhereT } from "./schemas";
 import { calculateUnitPrices, parsePrice, parseQuantity, type TargetUnit } from "./units";
+import { styleMatches } from "./style-match";
 
 export interface ToolResult { ok: boolean; data?: unknown; error?: { code: string; message: string }; warnings?: string[] }
 
@@ -404,10 +405,10 @@ export class ToolExecutor {
           break;
         }
         case "style": {
-          const o = await this.rt<any[]>("observe", { queries: [{ type: "element", ref: c.ref, styles: [c.property] }] });
+          const o = await this.rt<any[]>("observe", { queries: [{ type: "element", ref: c.ref, styles: [c.property, "font-size"] }] });
           const actual = o.ok && o.data[0]?.ok ? String(o.data[0].style[c.property]) : null;
-          const norm = (s: string | null) => (s ?? "").replace(/\s+/g, "").replace(/"/g, "").toLowerCase();
-          push(`style(${c.ref}).${c.property}`, norm(actual) === norm(c.equals), c.equals, actual);
+          const fs = o.ok && o.data[0]?.ok ? parseFloat(String(o.data[0].style["font-size"])) : NaN;
+          push(`style(${c.ref}).${c.property}`, styleMatches(c.property, c.equals, actual, Number.isFinite(fs) ? fs : null), c.equals, actual);
           break;
         }
         case "labels_present": {
