@@ -13,6 +13,12 @@ export const Styles = z
   .refine((o) => Object.keys(o).length > 0 && Object.keys(o).length <= 60, "1-60 properties");
 
 const LabelText = z.string().min(1).max(1000);
+// Checked with refine (not a JSON-schema pattern) so the \p{L} class never reaches provider schema validators.
+const LanguageName = z
+  .string()
+  .min(2)
+  .max(30)
+  .refine((s) => /^\p{L}[\p{L} -]*$/u.test(s), "letters, spaces and hyphens only, e.g. English");
 
 const Field = z.object({
   name: z.string().regex(/^[a-z][a-z0-9_]{0,23}$/),
@@ -80,6 +86,13 @@ export const TOOL_SCHEMAS = {
       maxReplacements: z.number().int().min(1).max(5000).optional().describe("default 500"),
     })
     .strict(),
+  translate_page: z
+    .object({
+      targetLanguage: LanguageName.describe("language to translate into, e.g. English"),
+      ref: Ref.optional().describe("translate only this element; omit for the whole page"),
+      sourceLanguage: LanguageName.optional().describe("optional; detected automatically"),
+    })
+    .strict(),
   set_text: z.object({ ref: Ref, text: z.string().max(50000) }).strict(),
   set_html: z.object({ ref: Ref, html: z.string().max(100000) }).strict(),
   insert_html: z.object({ anchorRef: Ref, position: z.enum(["before", "after", "prepend", "append"]), html: z.string().min(1).max(100000) }).strict(),
@@ -141,7 +154,7 @@ export type ToolName = keyof typeof TOOL_SCHEMAS;
 export const TOOL_NAMES = Object.keys(TOOL_SCHEMAS) as ToolName[];
 export const MUTATING: ReadonlySet<ToolName> = new Set([
   "compare_unit_prices", "hide_elements", "set_styles", "add_labels", "reorder_group", "filter_group", "render_table",
-  "replace_text", "set_text", "set_html", "insert_html", "remove_elements", "set_attributes", "add_css", "run_script",
+  "replace_text", "translate_page", "set_text", "set_html", "insert_html", "remove_elements", "set_attributes", "add_css", "run_script",
   "click", "type_text", "press_key", "navigate", "go_back", "go_forward", "reload",
 ]);
 /** Tools whose effects the undo journal cannot reverse. */
@@ -159,7 +172,9 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   hide_elements: "Hide elements with display:none (reversible).",
   set_styles: "Set any inline CSS properties on elements (kebab-case names, any valid values). Reversible.",
   add_labels: "Add visible agent-marked badge labels to elements. Use {calcId} for computed unit prices.",
-  replace_text: "Edit existing page text in place: find text (literal, or regex=true) and replace it, across the whole page or within ref. Works across inline tags (links, bold). Use this for rewording, translating, correcting or changing any text, numbers or prices. Reversible.",
+  replace_text: "Edit existing page text in place: find text (literal, or regex=true) and replace it, across the whole page or within ref. Works across inline tags (links, bold). Use this for rewording, correcting or changing specific text, numbers or prices (to translate a page or section use translate_page). Reversible.",
+  translate_page:
+    "Translate all visible text of the page (or of ref) into targetLanguage in ONE call: collects text segments, translates them in batches with the model, keeps numbers/prices/links unchanged, writes them in place and verifies. Reports translated/skipped counts. Reversible.",
   set_text: "Replace ALL content of an element with plain text (drops its child elements). Reversible.",
   set_html: "Replace the inner HTML of an element (rewrite a section, restructure content). Scripts inside are not executed. Reversible.",
   insert_html: "Insert new HTML before/after/inside (prepend/append) an anchor element: new paragraphs, banners, summaries, images, lists. Returns refs of inserted elements. Reversible.",
