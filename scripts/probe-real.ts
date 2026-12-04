@@ -5,7 +5,7 @@ import { callRuntime } from "../lib/runtime/bridge";
 
 async function main() {
   const url = process.argv[2]!;
-  const a = new LocalAdapter([new URL(url).hostname]);
+  const a = new LocalAdapter();
   const t0 = Date.now();
   const { handle, title } = await a.open(url);
   console.log("opened", title, Date.now() - t0, "ms");

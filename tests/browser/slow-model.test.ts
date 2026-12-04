@@ -20,7 +20,7 @@ class SlowProvider implements ModelProvider {
 
 describe("slow agent vs re-rendering page", () => {
   it("never reports verified while changes are gone", async () => {
-    const a = new LocalAdapter([]);
+    const a = new LocalAdapter();
     const { handle } = await a.open(`${FIXTURE_ORIGIN}/heldout/rerender.html`);
     const s = await a.withPage(handle, (page) =>
       runAgent({ page, runtimeKey: "__wma_" + "5a".repeat(12), txId: "slow", instruction: "Add the price per 100 ml to each olive oil", recipeHints: [], provider: new SlowProvider(1500),
@@ -36,7 +36,7 @@ describe("slow agent vs re-rendering page", () => {
 
 describe("table fallback survives re-rendering", () => {
   it("verified table stays after the list re-renders", async () => {
-    const a = new LocalAdapter([]);
+    const a = new LocalAdapter();
     const { handle } = await a.open(`${FIXTURE_ORIGIN}/heldout/rerender.html`);
     const s = await a.withPage(handle, (page) =>
       runAgent({ page, runtimeKey: "__wma_" + "5b".repeat(12), txId: "slow2", instruction: "Compare the price per 100 ml of these olive oils as a table", recipeHints: [], provider: new SlowProvider(1500),

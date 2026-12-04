@@ -34,31 +34,34 @@ export function isPrivateIP(ip: string): boolean {
   return true;
 }
 
-export function hostAllowed(host: string, approved: string[]): boolean {
-  const h = host.toLowerCase().replace(/\.$/, "");
-  if (approved.includes("*")) return true;
-  return approved.some((d) => h === d || h.endsWith("." + d));
+/** Accepts what a browser address bar accepts: adds https:// when the scheme is missing. */
+export function normalizeUrlInput(raw: string): string {
+  const t = (raw ?? "").trim();
+  if (/^[a-z][a-z0-9+.-]*:/i.test(t)) return t;
+  return "https://" + t;
 }
 
-/** Static checks on a user-supplied URL (no network). */
-export function checkUrlSyntax(raw: string, approved: string[]): UrlCheck {
-  if (typeof raw !== "string" || raw.length > 2048) return { ok: false, reason: "URL too long" };
+/**
+ * Static checks on a user- or agent-supplied URL (no network). Any public http(s) site is allowed.
+ * The only rule kept: no loopback / private-network / cloud-metadata hosts, so a typed URL cannot read
+ * data from inside the server that runs the browser.
+ */
+export function checkUrlSyntax(raw: string): UrlCheck {
+  if (typeof raw !== "string" || raw.length > 4096) return { ok: false, reason: "URL too long" };
   let url: URL;
   try {
-    url = new URL(raw.trim());
+    url = new URL(normalizeUrlInput(raw));
   } catch {
     return { ok: false, reason: "Not a valid URL" };
   }
-  if (url.protocol !== "https:") return { ok: false, reason: "Only https:// URLs are allowed" };
-  if (url.username || url.password) return { ok: false, reason: "Credentials in URLs are not allowed" };
-  if (url.port && url.port !== "443") return { ok: false, reason: "Non-standard ports are not allowed" };
+  if (url.protocol !== "https:" && url.protocol !== "http:") return { ok: false, reason: "Only http(s) URLs can be opened" };
   const host = url.hostname.toLowerCase();
   if (host === FIXTURE_HOST) return { ok: true, url, fixture: true };
-  if (isIP(host.replace(/^\[|\]$/g, ""))) return { ok: false, reason: "IP-address URLs are not allowed" };
+  const bare = host.replace(/^\[|\]$/g, "");
+  if (isIP(bare)) return isPrivateIP(bare) ? { ok: false, reason: "Private-network addresses are blocked" } : { ok: true, url, fixture: false };
   if (!host.includes(".") || /\.(local|localhost|internal|invalid|test|home|lan|corp)$/.test(host) || host === "localhost") {
-    return { ok: false, reason: "Internal hostnames are not allowed" };
+    return { ok: false, reason: "Private-network hostnames are blocked" };
   }
-  if (!hostAllowed(host, approved)) return { ok: false, reason: `Domain not on the reviewed allowlist (${approved.join(", ") || "none configured"})` };
   return { ok: true, url, fixture: false };
 }
 

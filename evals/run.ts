@@ -41,7 +41,7 @@ async function main() {
     console.error("BLOCKED: WMA_MOCK_MODEL is set; unset it for real evals or pass --mock explicitly.");
     process.exit(2);
   }
-  const adapter = new LocalAdapter(["example.com"]);
+  const adapter = new LocalAdapter();
   const limits = { maxRounds: 8, maxToolCalls: 20, maxRepairs: 2, runTimeoutMs: 90_000, maxObservationBytes: 50_000 };
   const set = process.argv.includes("--set") ? process.argv[process.argv.indexOf("--set") + 1] : "all";
   const pool = set === "heldout" ? CASES : set === "blind" ? BLIND_CASES : [...CASES, ...BLIND_CASES];

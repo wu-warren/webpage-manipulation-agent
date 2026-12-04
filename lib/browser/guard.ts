@@ -1,12 +1,13 @@
-// Egress policy enforced on the browser context itself (every request, redirect hop, frame, popup).
+// Egress policy enforced on the browser context itself. Any public site is allowed; the only block is
+// loopback/private-network/metadata addresses (protects the machine running the browser).
 import type { BrowserContext, Route } from "playwright-core";
-import { FIXTURE_HOST, hostAllowed, hostResolvesPublic, isPrivateIP } from "../security/urls";
+import { FIXTURE_HOST, hostResolvesPublic, isPrivateIP } from "../security/urls";
 import { FIXTURES } from "../fixtures/fixtures.generated";
 import { isIP } from "node:net";
 
 export interface GuardStats { blocked: { url: string; reason: string }[]; killed?: boolean }
 
-export interface GuardOptions { approvedDomains: string[]; allowFixtures: boolean }
+export interface GuardOptions { allowFixtures: boolean }
 
 function fixtureResponse(route: Route, pathname: string) {
   const key = pathname.replace(/^\//, "");
@@ -22,16 +23,13 @@ export async function decide(rawUrl: string, isNav: boolean, opts: GuardOptions)
   } catch {
     return { allow: false, reason: "unparseable" };
   }
-  if (u.protocol === "data:" || u.protocol === "blob:") return isNav ? { allow: false, reason: "data/blob navigation" } : { allow: true };
-  if (u.protocol !== "https:" && u.protocol !== "http:") return { allow: false, reason: `scheme ${u.protocol}` };
+  if (u.protocol === "data:" || u.protocol === "blob:" || u.protocol === "about:") return { allow: true };
+  if (u.protocol !== "https:" && u.protocol !== "http:" && u.protocol !== "wss:" && u.protocol !== "ws:") return { allow: false, reason: `scheme ${u.protocol}` };
   const host = u.hostname.toLowerCase();
   if (host === FIXTURE_HOST) return opts.allowFixtures ? { fixture: u.pathname } : { allow: false, reason: "fixtures disabled" };
-  if (u.protocol === "http:") return { allow: false, reason: "plain http" };
-  if (u.username || u.password) return { allow: false, reason: "credentials in URL" };
-  if (u.port && u.port !== "443") return { allow: false, reason: "non-standard port" };
+  void isNav;
   const bare = host.replace(/^\[|\]$/g, "");
-  if (isIP(bare)) return isPrivateIP(bare) ? { allow: false, reason: "private IP" } : isNav ? { allow: false, reason: "IP navigation" } : { allow: true };
-  if (isNav && !hostAllowed(host, opts.approvedDomains)) return { allow: false, reason: "navigation outside allowlist" };
+  if (isIP(bare)) return isPrivateIP(bare) ? { allow: false, reason: "private IP" } : { allow: true };
   if (!(await hostResolvesPublic(host))) return { allow: false, reason: "host resolves to non-public address" };
   return { allow: true };
 }
@@ -63,10 +61,25 @@ export async function installGuard(context: BrowserContext, opts: GuardOptions, 
       })
       .catch(() => {});
   });
-  // WebSockets are not needed for read-and-transform and are a common exfiltration/SSRF channel.
-  await context.routeWebSocket(/.*/, (ws) => ws.close({ code: 1008, reason: "blocked by policy" }));
+  // WebSockets: allowed to public hosts, same private-network rule as HTTP.
+  await context.routeWebSocket(/.*/, async (ws) => {
+    const d = await decide(ws.url(), false, opts);
+    if ("allow" in d && d.allow) ws.connectToServer();
+    else ws.close({ code: 1008, reason: "blocked: private network" });
+  });
+  // New windows / target=_blank: open in the single visible tab instead.
   context.on("page", (p) => {
-    // popups / new windows are closed immediately; only the first page is used
-    if (context.pages().length > 1) p.close().catch(() => {});
+    const first = context.pages()[0];
+    if (!first || first === p) return;
+    p.waitForLoadState("domcontentloaded", { timeout: 10_000 })
+      .catch(() => {})
+      .then(() => {
+        const u = p.url();
+        p.close().catch(() => {});
+        if (!u || !/^https?:/.test(u)) return;
+        void decide(u, true, opts).then((d) => {
+          if ("fixture" in d || d.allow) first.goto(u, { waitUntil: "domcontentloaded", timeout: 20_000 }).catch(() => {});
+        });
+      });
   });
 }

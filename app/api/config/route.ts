@@ -1,8 +1,9 @@
 import { json } from "@/lib/http";
 import { getConfig } from "@/lib/config";
-import { fixtureList } from "@/lib/session/service";
 
 export const runtime = "nodejs";
+
+const DEFAULT_URL = "https://en.wikipedia.org/wiki/Alan_Turing";
 
 // Public, non-secret configuration for the UI.
 export async function GET() {
@@ -12,8 +13,7 @@ export async function GET() {
   return json({
     mode: c.mode,
     disabled: c.disabled,
-    approvedDomains: c.approvedDomains,
-    fixtures: fixtureList(),
+    defaultUrl: process.env.DEFAULT_URL || DEFAULT_URL,
     model: mock ? "mock" : parley ? "parley" : "unconfigured",
     modelName: mock ? "MOCK scripted planner (not an LLM)" : parley ? process.env.PARLEY_MODEL : null,
     browser: process.env.BROWSERBASE_API_KEY || c.mode === "production" ? "browserbase" : c.mode === "server" ? "server" : "local",

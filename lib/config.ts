@@ -26,7 +26,6 @@ export interface AppConfig {
   publicOrigin: string | null;
   maxBrowserSessions: number;
   disabled: boolean;
-  approvedDomains: string[];
   limits: {
     maxRounds: number;
     maxToolCalls: number;
@@ -61,21 +60,16 @@ export function getConfig(): AppConfig {
     publicOrigin,
     maxBrowserSessions: int("MAX_BROWSER_SESSIONS", mode === "local" ? 20 : 6, 1, 50),
     disabled: process.env.WMA_DISABLED === "1" || process.env.WMA_DISABLED === "true",
-    approvedDomains: (process.env.APPROVED_DOMAINS || "")
-      .split(",")
-      .map((d) => d.trim().toLowerCase())
-      // "*" = any public https site (still subject to the IP/port/scheme checks and the egress guard)
-      .filter((d) => d === "*" || /^[a-z0-9.-]+\.[a-z]{2,}$/.test(d)),
     limits: {
-      maxRounds: int("AGENT_MAX_ROUNDS", 8, 1, 12),
-      maxToolCalls: int("AGENT_MAX_TOOL_CALLS", 20, 1, 30),
-      maxRepairs: 2,
-      runTimeoutMs: int("AGENT_RUN_TIMEOUT_MS", 55_000, 5_000, 280_000),
-      sessionTtlSec: int("SESSION_TTL_SECONDS", 600, 60, 3600),
+      maxRounds: int("AGENT_MAX_ROUNDS", 25, 1, 60),
+      maxToolCalls: int("AGENT_MAX_TOOL_CALLS", 80, 1, 200),
+      maxRepairs: 6,
+      runTimeoutMs: int("AGENT_RUN_TIMEOUT_MS", 240_000, 5_000, 900_000),
+      sessionTtlSec: int("SESSION_TTL_SECONDS", 1800, 60, 21_600),
       runsPerHour: int("RATE_LIMIT_RUNS_PER_HOUR", 30, 1, 1000),
       globalRunsPerDay: int("GLOBAL_RUNS_PER_DAY", 500, 1, 100_000),
-      maxInstructionChars: 4000,
-      maxObservationBytes: 50_000,
+      maxInstructionChars: 20_000,
+      maxObservationBytes: 120_000,
     },
   };
 }

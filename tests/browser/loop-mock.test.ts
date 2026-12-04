@@ -8,7 +8,7 @@ import { FIXTURE_ORIGIN } from "@/lib/security/urls";
 import { callRuntime } from "@/lib/runtime/bridge";
 
 const KEY = "__wma_" + "cd".repeat(12);
-const adapter = new LocalAdapter(["example.com"]);
+const adapter = new LocalAdapter();
 const limits = { maxRounds: 12, maxToolCalls: 20, maxRepairs: 2, runTimeoutMs: 30000, maxObservationBytes: 50000 };
 let handle = "";
 afterEach(async () => { if (handle) await adapter.close(handle); handle = ""; });

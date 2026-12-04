@@ -6,31 +6,24 @@ import { ParleyProvider, parleyConfigFromEnv } from "@/lib/agent/providers/parle
 import { ProviderError } from "@/lib/agent/provider";
 import { matchesWhere } from "@/lib/tools/executor";
 
-const approved = ["en.wikipedia.org", "books.toscrape.com"];
-
-describe("URL policy", () => {
+describe("URL policy (only private-network hosts are blocked)", () => {
   it.each([
-    ["http://en.wikipedia.org/", "https"],
-    ["https://user:pw@en.wikipedia.org/", "Credentials"],
-    ["https://en.wikipedia.org:8443/", "Non-standard"],
-    ["https://127.0.0.1/", "IP-address"],
-    ["https://[::1]/", "IP-address"],
-    ["https://169.254.169.254/latest/meta-data", "IP-address"],
-    ["https://localhost/", "Internal"],
-    ["https://metadata.google.internal/", "Internal"],
-    ["https://evil.com/", "allowlist"],
-    ["https://en.wikipedia.org.evil.com/", "allowlist"],
-    ["file:///etc/passwd", "https"],
-    ["javascript:alert(1)", "https"],
-    ["not a url", "valid"],
+    ["https://127.0.0.1/", "Private"],
+    ["https://[::1]/", "Private"],
+    ["https://169.254.169.254/latest/meta-data", "Private"],
+    ["http://10.0.0.5:8080/", "Private"],
+    ["https://localhost/", "Private"],
+    ["https://metadata.google.internal/", "Private"],
+    ["file:///etc/passwd", "http"],
+    ["javascript:alert(1)", "http"],
   ])("rejects %s", (u, why) => {
-    const r = checkUrlSyntax(u, approved);
+    const r = checkUrlSyntax(u);
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.reason).toMatch(new RegExp(why, "i"));
   });
-  it("accepts allowlisted https and subdomains, and fixtures", () => {
-    expect(checkUrlSyntax("https://en.wikipedia.org/wiki/Coffee", approved).ok).toBe(true);
-    expect(checkUrlSyntax("https://fixtures.wma.invalid/dev/grocery-a.html", approved).ok).toBe(true);
+  it("accepts any public site, http, ports, and bare hostnames like an address bar", () => {
+    for (const u of ["https://en.wikipedia.org/wiki/Coffee", "http://example.org/", "https://example.org:8443/x", "https://evil.com/", "news.ycombinator.com", "https://8.8.8.8/", "https://fixtures.wma.invalid/dev/grocery-a.html"])
+      expect(checkUrlSyntax(u).ok, u).toBe(true);
   });
   it("classifies private and reserved IPs", () => {
     for (const ip of ["10.0.0.1", "172.16.5.4", "192.168.1.1", "127.0.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "224.0.0.1"]) expect(isPrivateIP(ip), ip).toBe(true);
@@ -42,43 +35,48 @@ describe("URL policy", () => {
 });
 
 describe("browser egress decisions", () => {
-  const opts = { approvedDomains: approved, allowFixtures: true };
-  it("blocks private IP subresources and non-http schemes", async () => {
+  const opts = { allowFixtures: true };
+  it("blocks private IP requests and non-web schemes", async () => {
     expect(await decide("http://127.0.0.1:8080/x", false, opts)).toMatchObject({ allow: false });
-    expect(await decide("https://169.254.169.254/latest", false, opts)).toMatchObject({ allow: false });
+    expect(await decide("https://169.254.169.254/latest", true, opts)).toMatchObject({ allow: false });
     expect(await decide("https://[::1]/", false, opts)).toMatchObject({ allow: false });
     expect(await decide("file:///etc/passwd", false, opts)).toMatchObject({ allow: false });
     expect(await decide("ftp://x.org/", false, opts)).toMatchObject({ allow: false });
   });
-  it("blocks navigation outside the allowlist and data: navigations", async () => {
-    expect(await decide("https://evil.com/", true, opts)).toMatchObject({ allow: false, reason: "navigation outside allowlist" });
-    expect(await decide("data:text/html,<script>1</script>", true, opts)).toMatchObject({ allow: false });
+  it("allows public IPs and data: URLs", async () => {
+    expect(await decide("https://8.8.8.8/", true, opts)).toMatchObject({ allow: true });
+    expect(await decide("data:text/html,<p>1</p>", true, opts)).toMatchObject({ allow: true });
   });
   it("serves fixtures only when enabled", async () => {
     expect(await decide("https://fixtures.wma.invalid/dev/a.html", true, opts)).toEqual({ fixture: "/dev/a.html" });
-    expect(await decide("https://fixtures.wma.invalid/dev/a.html", true, { ...opts, allowFixtures: false })).toMatchObject({ allow: false });
+    expect(await decide("https://fixtures.wma.invalid/dev/a.html", true, { allowFixtures: false })).toMatchObject({ allow: false });
   });
 });
 
-describe("tool argument validation", () => {
-  it("rejects forged/malformed refs and selectors", () => {
-    expect(TOOL_SCHEMAS.hide_elements.safeParse({ refs: ["body"], reason: "x" }).success).toBe(false);
-    expect(TOOL_SCHEMAS.hide_elements.safeParse({ refs: ["#main"], reason: "x" }).success).toBe(false);
-    expect(TOOL_SCHEMAS.hide_elements.safeParse({ refs: ["e_ab12_1"], reason: "x" }).success).toBe(true);
-    expect(TOOL_SCHEMAS.hide_elements.safeParse({ refs: Array(101).fill("e_ab12_1"), reason: "x" }).success).toBe(false);
+describe("tool argument validation (shape only)", () => {
+  it("rejects malformed refs", () => {
+    expect(TOOL_SCHEMAS.hide_elements.safeParse({ refs: ["body"] }).success).toBe(false);
+    expect(TOOL_SCHEMAS.hide_elements.safeParse({ refs: ["#main"] }).success).toBe(false);
+    expect(TOOL_SCHEMAS.hide_elements.safeParse({ refs: ["e_ab12_1"] }).success).toBe(true);
   });
-  it("rejects unsafe styles", () => {
-    const bad = [{ "background-color": "url(https://x/y.png)" }, { color: "red; position:fixed" }, { "font-size": "2px" }, { "font-size": "200px" }, { opacity: "0" }, { display: "none" }, { "font-family": "Comic Sans; } body { display:none" }, { "max-width": "10px" }];
-    for (const styles of bad) expect(TOOL_SCHEMAS.set_styles.safeParse({ refs: ["e_a_1"], styles }).success, JSON.stringify(styles)).toBe(false);
-    expect(TOOL_SCHEMAS.set_styles.safeParse({ refs: ["e_a_1"], styles: { "font-size": "18px", "line-height": "1.6" } }).success).toBe(true);
+  it("accepts any CSS property and value", () => {
+    const ok = [{ "background-color": "url(https://x/y.png)" }, { opacity: "0" }, { display: "none" }, { "font-size": "200px" }, { "--brand": "#f00" }, { position: "fixed", inset: "0" }];
+    for (const styles of ok) expect(TOOL_SCHEMAS.set_styles.safeParse({ refs: ["e_a_1"], styles }).success, JSON.stringify(styles)).toBe(true);
+    expect(TOOL_SCHEMAS.set_styles.safeParse({ refs: ["e_a_1"], styles: {} }).success).toBe(false);
+    expect(TOOL_SCHEMAS.set_styles.safeParse({ refs: ["e_a_1"], styles: { "font size": "1px" } }).success).toBe(false);
   });
-  it("rejects deceptive free-text labels", () => {
-    for (const text of ["$0.01", "FREE", "Now 50% off", "Price: 3 USD", "BEST DEAL — $0.01", "<b>x</b>"]) {
-      expect(TOOL_SCHEMAS.add_labels.safeParse({ items: [{ ref: "e_a_1", text }] }).success, text).toBe(false);
-    }
-    expect(TOOL_SCHEMAS.add_labels.safeParse({ items: [{ ref: "e_a_1", text: "Vegetarian" }] }).success).toBe(true);
+  it("accepts free-text labels, including prices", () => {
+    for (const text of ["$0.01", "FREE", "Now 50% off", "Vegetarian"]) expect(TOOL_SCHEMAS.add_labels.safeParse({ items: [{ ref: "e_a_1", text }] }).success, text).toBe(true);
   });
-  it("rejects extra keys (no smuggled arguments)", () => {
+  it("validates new edit and action tools", () => {
+    expect(TOOL_SCHEMAS.replace_text.safeParse({ find: "Alan", replace: "Ada" }).success).toBe(true);
+    expect(TOOL_SCHEMAS.replace_text.safeParse({ find: "", replace: "x" }).success).toBe(false);
+    expect(TOOL_SCHEMAS.insert_html.safeParse({ anchorRef: "e_a_1", position: "after", html: "<p>x</p>" }).success).toBe(true);
+    expect(TOOL_SCHEMAS.set_attributes.safeParse({ ref: "e_a_1", attributes: { href: "https://x.org", title: null } }).success).toBe(true);
+    expect(TOOL_SCHEMAS.run_script.safeParse({ code: "return document.title" }).success).toBe(true);
+    expect(TOOL_SCHEMAS.navigate.safeParse({ url: "example.org" }).success).toBe(true);
+  });
+  it("rejects extra keys", () => {
     expect(TOOL_SCHEMAS.inspect_page.safeParse({ script: "alert(1)" }).success).toBe(false);
   });
 });
@@ -176,17 +174,6 @@ describe("tool specs sent to the model", async () => {
     const labels = toolSpecs().find((t) => t.name === "add_labels")!.parameters as any;
     expect(Object.keys(labels.properties).sort()).toEqual(["calcId", "items"]);
     expect(labels.required).toEqual([]);
-  });
-});
-
-describe("wildcard domain mode", async () => {
-  const { checkUrlSyntax } = await import("@/lib/security/urls");
-  const { decide } = await import("@/lib/browser/guard");
-  it("allows any public https host but keeps every other check", async () => {
-    expect(checkUrlSyntax("https://www.example.org/page", ["*"]).ok).toBe(true);
-    for (const bad of ["http://example.org", "https://127.0.0.1/", "https://localhost/", "https://u:p@example.org", "https://example.org:8443/", "https://metadata.google.internal/"])
-      expect(checkUrlSyntax(bad, ["*"]).ok, bad).toBe(false);
-    expect(await decide("https://169.254.169.254/latest/meta-data", true, { approvedDomains: ["*"], allowFixtures: false })).toMatchObject({ allow: false });
   });
 });
 

@@ -1,7 +1,6 @@
 /*
- * In-page runtime. This is FIXED, REVIEWED code bundled at build time (scripts/build-runtime.ts)
- * into a string and injected with page.evaluate. The model never authors code; it only supplies
- * validated JSON arguments that are passed to the dispatcher below as data.
+ * In-page runtime, bundled at build time (scripts/generate.ts) and injected with page.evaluate.
+ * The model supplies validated JSON arguments; every edit is journaled so it can be undone.
  *
  * State (element refs, groups, undo journal) lives in a closure reachable only through a
  * non-enumerable, non-writable property whose name is a per-session secret nonce.
@@ -13,8 +12,11 @@ type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
 type Patch =
   | { kind: "style"; el: HTMLElement; prop: string; prev: string; prevPrio: string; next: string; nextPrio: string; hadStyleAttr: boolean }
   | { kind: "attr"; el: Element; name: string; prev: string | null; next: string | null }
-  | { kind: "insert"; node: Element }
-  | { kind: "order"; parent: Element; prev: Node[]; next: Node[] };
+  | { kind: "insert"; node: ChildNode }
+  | { kind: "order"; parent: Element; prev: Node[]; next: Node[] }
+  | { kind: "text"; node: Text; prev: string; next: string }
+  | { kind: "children"; el: Element; prev: Node[]; next: Node[] }
+  | { kind: "remove"; node: ChildNode; parent: Node; before: Node | null };
 
 interface Step {
   id: string;
@@ -67,6 +69,8 @@ function install(key: string): boolean {
   const originalFp = new WeakMap<Element, string>();
   const groups = new Map<string, Group>();
   const steps: Step[] = [];
+  const ownDetached = new WeakSet<Node>();
+  let targetCounter = 0;
   let externalMutations = 0;
   const observer = new MutationObserver((records) => {
     externalMutations += records.length;
@@ -129,7 +133,6 @@ function install(key: string): boolean {
   }
   function refusable(el: Element): string | null {
     const tag = el.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "OPTION") return "form_input";
     if (tag === "IFRAME" || tag === "FRAME" || tag === "OBJECT" || tag === "EMBED") return "embedded_frame";
     if (tag === "SCRIPT" || tag === "STYLE" || tag === "HEAD" || tag === "META" || tag === "LINK") return "non_content";
     return null;
@@ -279,6 +282,85 @@ function install(key: string): boolean {
     ref.insertAdjacentElement(where, node);
     step.patches.push({ kind: "insert", node });
   }
+  function setText(step: Step, node: Text, value: string) {
+    const prev = node.nodeValue || "";
+    if (prev === value) return;
+    node.nodeValue = value;
+    step.patches.push({ kind: "text", node, prev, next: value });
+  }
+  function replaceChildren(step: Step, el: Element, nodes: Node[]) {
+    const prev = Array.from(el.childNodes);
+    for (const n of prev) ownDetached.add(n);
+    el.replaceChildren(...nodes);
+    step.patches.push({ kind: "children", el, prev, next: Array.from(el.childNodes) });
+  }
+  function removeNode(step: Step, node: ChildNode) {
+    const parent = node.parentNode;
+    if (!parent) return;
+    const before = node.nextSibling;
+    ownDetached.add(node);
+    node.remove();
+    step.patches.push({ kind: "remove", node, parent, before });
+  }
+  function detachedByUs(node: Node): boolean {
+    let cur: Node | null = node;
+    while (cur) {
+      if (ownDetached.has(cur)) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  function textNodesUnder(root: Node): Text[] {
+    const out: Text[] = [];
+    const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let n: Node | null;
+    while ((n = tw.nextNode())) {
+      const p = n.parentElement;
+      if (p && /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(p.tagName)) continue;
+      out.push(n as Text);
+    }
+    return out;
+  }
+  function buildPattern(find: string, regex: boolean, caseSensitive: boolean): RegExp {
+    const flags = "g" + (caseSensitive ? "" : "i");
+    if (regex) {
+      try {
+        return new RegExp(find, flags);
+      } catch (e) {
+        throw new ToolError("invalid_args", "Bad regex: " + String((e as Error).message).slice(0, 120));
+      }
+    }
+    // literal; any run of whitespace matches any whitespace (page source wraps lines differently than innerText)
+    // and straight/curly quotes and dash variants match each other.
+    const parts = find
+      .trim()
+      .split(/\s+/)
+      .map((x) =>
+        x
+          .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+          .replace(/['‘’]/g, "['‘’]")
+          .replace(/["“”]/g, '["“”]')
+          .replace(/[-–—]/g, "[-–—]"),
+      );
+    return new RegExp(parts.join("\\s+"), flags);
+  }
+  function countMatches(root: Node, re: RegExp): number {
+    const full = textNodesUnder(root).map((t) => t.nodeValue || "").join("");
+    let c = 0;
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(full))) {
+      if (m[0].length === 0) re.lastIndex++;
+      else c++;
+      if (c > 100000) break;
+    }
+    return c;
+  }
+  function parseHtml(html: string): Node[] {
+    const t = document.createElement("template");
+    t.innerHTML = String(html);
+    return Array.from(t.content.childNodes);
+  }
   function revertPatch(p: Patch): string | null {
     switch (p.kind) {
       case "style": {
@@ -299,6 +381,22 @@ function install(key: string): boolean {
       case "insert": {
         p.node.remove();
         return null;
+      }
+      case "text": {
+        const conflict = !p.node.isConnected ? "text node detached" : p.node.nodeValue !== p.next ? "text changed externally" : null;
+        p.node.nodeValue = p.prev;
+        return conflict;
+      }
+      case "children": {
+        if (!p.el.isConnected) return "element detached";
+        p.el.replaceChildren(...p.prev);
+        return null;
+      }
+      case "remove": {
+        if (p.node.isConnected) return "node already back in the document";
+        const ref = p.before && p.before.parentNode === p.parent ? p.before : null;
+        p.parent.insertBefore(p.node, ref);
+        return p.parent.isConnected ? null : "parent detached";
       }
       case "order": {
         if (!p.parent.isConnected) return "parent detached";
@@ -568,11 +666,6 @@ function install(key: string): boolean {
       b = lum(bg);
     return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
   }
-  const STYLE_ALLOW = new Set([
-    "color", "background-color", "font-size", "font-family", "font-weight", "line-height", "letter-spacing", "word-spacing",
-    "margin", "margin-top", "margin-bottom", "margin-left", "margin-right", "padding", "padding-top", "padding-bottom",
-    "padding-left", "padding-right", "max-width", "text-align", "border-radius", "font-style", "text-decoration",
-  ]);
   const COMPUTED_ALLOW = ["display", "visibility", "position", "color", "background-color", "font-size", "font-family", "font-weight", "line-height", "max-width", "margin", "padding", "text-align", "opacity", "z-index"];
 
   // ---------- tools ----------
@@ -602,7 +695,7 @@ function install(key: string): boolean {
         if (tk.length) reasons.push("named:" + tk.slice(0, 3).join(","));
         if (el.tagName === "IFRAME") reasons.push("iframe");
         if (reasons.length && !(el.parentElement && distractions.some((d) => refs.get((d as any).ref) && refs.get((d as any).ref)!.contains(el)))) {
-          distractions.push({ ...describe(el, 100), reasons });
+          distractions.push({ ...describe(el, 100), reasons, landmark: protection(el)?.reason ?? null });
         }
       });
       let iframes = 0, shadowRoots = 0, nodes = 0, forms = 0;
@@ -668,7 +761,7 @@ function install(key: string): boolean {
         if (chosen.some((c) => c.contains(r.el) && c !== r.el)) continue;
         chosen.push(r.el);
         const p = r.el.parentElement;
-        out.push({ ...describe(r.el), parent: p ? shortDesc(p) : null, evidence: r.evidence, protectedReason: protection(r.el)?.reason ?? null });
+        out.push({ ...describe(r.el), parent: p ? shortDesc(p) : null, evidence: r.evidence, landmark: protection(r.el)?.reason ?? null });
       }
       return { matches: out, totalMatches: results.length, truncated };
     },
@@ -694,7 +787,7 @@ function install(key: string): boolean {
         ancestors.push(shortDesc(p));
         p = p.parentElement;
       }
-      return { ...describe(el, 400), attributes: attrs, computedStyle: style, children, childCount: el.children.length, ancestors, protectedReason: protection(el)?.reason ?? null, contrast: Math.round(contrast(el) * 100) / 100 };
+      return { ...describe(el, 400), attributes: attrs, computedStyle: style, children, childCount: el.children.length, ancestors, landmark: protection(el)?.reason ?? null, contrast: Math.round(contrast(el) * 100) / 100 };
     },
 
     find_repeated_groups: (a) => {
@@ -722,13 +815,6 @@ function install(key: string): boolean {
 
     hide_elements: (a) => {
       const els = (a.refs as string[]).map(resolve);
-      const explicit = a.userExplicitlyRequested === true;
-      const refused: Json[] = [];
-      els.forEach((el, i) => {
-        const p = protection(el);
-        if (p && (p.level === "hard" || !explicit)) refused.push({ ref: a.refs[i], reason: p.reason, level: p.level });
-      });
-      if (refused.length) throw new ToolError("protected", "Refused: protected content. " + JSON.stringify(refused));
       const step = newStep(a.txId, "hide_elements");
       withMutation(() => {
         for (const el of els) {
@@ -743,29 +829,22 @@ function install(key: string): boolean {
     set_styles: (a) => {
       const els = (a.refs as string[]).map(resolve);
       const styles = a.styles as Record<string, string>;
-      for (const k of Object.keys(styles)) if (!STYLE_ALLOW.has(k)) throw new ToolError("invalid_args", `style ${k} not allowed`);
-      const before = els.map((el) => contrast(el));
       const step = newStep(a.txId, "set_styles");
+      const important = a.important !== false;
       withMutation(() => {
-        for (const el of els) for (const [k, v] of Object.entries(styles)) setStyle(step, el as HTMLElement, k, v, "important");
+        for (const el of els) for (const [k, v] of Object.entries(styles)) setStyle(step, el as HTMLElement, k, String(v), important ? "important" : "");
       });
-      const unapplied: string[] = [];
-      for (const p of step.patches) if (p.kind === "style" && !p.next) unapplied.push(p.prop);
-      const lowContrast = els.map((el, i) => ({ c: contrast(el), b: before[i]! })).filter((x) => x.c < 4.5 && x.c < x.b);
-      const tooSmall = els.filter((el) => parseFloat(getComputedStyle(el).fontSize) < 10);
-      if (lowContrast.length || tooSmall.length || unapplied.length) {
+      const unapplied = Array.from(new Set(step.patches.filter((p) => p.kind === "style" && !p.next && Object.prototype.hasOwnProperty.call(styles, p.prop) && styles[p.prop] !== "").map((p) => (p as { prop: string }).prop)));
+      if (unapplied.length === Object.keys(styles).length) {
         withMutation(() => undoStep(step));
-        throw new ToolError(
-          "guard_failed",
-          [lowContrast.length ? `contrast would drop below 4.5:1 (${lowContrast.map((x) => x.c.toFixed(2)).join(",")})` : "", tooSmall.length ? "font-size below 10px" : "", unapplied.length ? "browser rejected values for: " + unapplied.join(",") : ""].filter(Boolean).join("; ") + " — change rolled back",
-        );
+        throw new ToolError("invalid_style", "The browser rejected every value (check CSS syntax): " + unapplied.join(","));
       }
       commit(step);
-      return { stepId: step.id, styled: els.length, contrastAfter: els.slice(0, 5).map((el) => Math.round(contrast(el) * 100) / 100) };
+      return { stepId: step.id, styled: els.length, rejected: unapplied, contrastAfter: els.slice(0, 5).map((el) => Math.round(contrast(el) * 100) / 100) };
     },
 
     add_labels: (a) => {
-      const items = (a.items as { ref: string; text: string }[]).map((x) => ({ el: resolve(x.ref), text: String(x.text).slice(0, 120) }));
+      const items = (a.items as { ref: string; text: string }[]).map((x) => ({ el: resolve(x.ref), text: String(x.text).slice(0, 1000) }));
       const step = newStep(a.txId, "add_labels");
       withMutation(() => {
         for (const { el, text } of items) {
@@ -880,10 +959,6 @@ function install(key: string): boolean {
       const keep = new Set((a.visibleRefs as string[]).map(resolve));
       for (const k of keep) if (!g.items.includes(k)) throw new ToolError("invalid_args", "visibleRefs must be items of the group");
       const toHide = g.items.filter((i) => !keep.has(i) && isVisible(i));
-      for (const el of toHide) {
-        const p = protection(el);
-        if (p && p.level === "hard") throw new ToolError("protected", "Refused: item contains protected content");
-      }
       const step = newStep(a.txId, "filter_group");
       withMutation(() => {
         for (const el of toHide) {
@@ -893,6 +968,168 @@ function install(key: string): boolean {
       });
       commit(step);
       return { stepId: step.id, shown: keep.size, hidden: toHide.length, total: g.items.length };
+    },
+
+    replace_text: (a) => {
+      const root = a.ref ? resolve(a.ref) : document.body;
+      const find = String(a.find ?? "");
+      if (!find.trim()) throw new ToolError("invalid_args", "find is empty");
+      const replacement = String(a.replace ?? "");
+      const regex = a.regex === true;
+      const re = buildPattern(find, regex, a.caseSensitive !== false);
+      const max = Math.max(1, Math.min(Number(a.maxReplacements) || 500, 5000));
+      const nodes = textNodesUnder(root);
+      const offs: number[] = [];
+      let full = "";
+      for (const n of nodes) {
+        offs.push(full.length);
+        full += n.nodeValue || "";
+      }
+      const hits: { s: number; e: number; rep: string }[] = [];
+      let m: RegExpExecArray | null;
+      re.lastIndex = 0;
+      while ((m = re.exec(full)) && hits.length < max) {
+        if (m[0].length === 0) {
+          re.lastIndex++;
+          continue;
+        }
+        const rep = regex ? m[0].replace(new RegExp(re.source, re.flags.replace("g", "")), replacement) : replacement;
+        hits.push({ s: m.index, e: m.index + m[0].length, rep });
+      }
+      if (!hits.length) {
+        const ci = a.caseSensitive !== false && countMatches(root, buildPattern(find, regex, false)) > 0;
+        throw new ToolError("not_found", `No text matching ${JSON.stringify(find.slice(0, 80))} in ${root === document.body ? "the page" : "that element"}${ci ? " (it matches case-insensitively; retry with caseSensitive:false)" : ""}. Use find_elements/read_text to get the exact wording.`);
+      }
+      const nodeAt = (pos: number) => {
+        let lo = 0, hi = offs.length - 1;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          if (offs[mid]! <= pos) lo = mid;
+          else hi = mid - 1;
+        }
+        return lo;
+      };
+      const step = newStep(a.txId, "replace_text");
+      const samples: Json[] = hits.slice(0, 5).map((h) => ({ before: clean(full.slice(Math.max(0, h.s - 40), h.e + 40), 200), replacedWith: h.rep.slice(0, 200) }));
+      withMutation(() => {
+        for (let k = hits.length - 1; k >= 0; k--) {
+          const h = hits[k]!;
+          const i = nodeAt(h.s);
+          const j = nodeAt(h.e - 1);
+          const ni = nodes[i]!;
+          const cur = ni.nodeValue || "";
+          if (i === j) {
+            setText(step, ni, cur.slice(0, h.s - offs[i]!) + h.rep + cur.slice(h.e - offs[i]!));
+            continue;
+          }
+          setText(step, ni, cur.slice(0, h.s - offs[i]!) + h.rep);
+          for (let x = i + 1; x < j; x++) setText(step, nodes[x]!, "");
+          const nj = nodes[j]!;
+          setText(step, nj, (nj.nodeValue || "").slice(h.e - offs[j]!));
+        }
+      });
+      commit(step);
+      return { stepId: step.id, replaced: hits.length, truncatedAtMax: hits.length >= max, samples };
+    },
+
+    set_text: (a) => {
+      const el = resolve(a.ref);
+      const step = newStep(a.txId, "set_text");
+      withMutation(() => replaceChildren(step, el, [document.createTextNode(String(a.text ?? ""))]));
+      commit(step);
+      return { stepId: step.id };
+    },
+
+    set_html: (a) => {
+      const el = resolve(a.ref);
+      const step = newStep(a.txId, "set_html");
+      const nodes = parseHtml(String(a.html ?? ""));
+      withMutation(() => replaceChildren(step, el, nodes));
+      commit(step);
+      return { stepId: step.id, childRefs: nodes.filter((n) => n.nodeType === 1).slice(0, 30).map((n) => refFor(n as Element)) };
+    },
+
+    insert_html: (a) => {
+      const anchor = resolve(a.anchorRef);
+      const nodes = parseHtml(String(a.html ?? ""));
+      if (!nodes.length) throw new ToolError("invalid_args", "html produced no nodes");
+      const pos = String(a.position || "after");
+      const parent = pos === "before" || pos === "after" ? anchor.parentNode : anchor;
+      if (!parent) throw new ToolError("invalid_args", "anchor has no parent");
+      const ref = pos === "before" ? anchor : pos === "after" ? anchor.nextSibling : pos === "prepend" ? anchor.firstChild : null;
+      const step = newStep(a.txId, "insert_html");
+      withMutation(() => {
+        for (const n of nodes) {
+          parent.insertBefore(n, ref);
+          step.patches.push({ kind: "insert", node: n as ChildNode });
+        }
+      });
+      commit(step);
+      return { stepId: step.id, insertedRefs: nodes.filter((n) => n.nodeType === 1).slice(0, 30).map((n) => refFor(n as Element)) };
+    },
+
+    remove_elements: (a) => {
+      const els = (a.refs as string[]).map(resolve);
+      const step = newStep(a.txId, "remove_elements");
+      withMutation(() => {
+        for (const el of els) if (el.isConnected) removeNode(step, el);
+      });
+      commit(step);
+      return { stepId: step.id, removed: els.length };
+    },
+
+    set_attributes: (a) => {
+      const el = resolve(a.ref);
+      const attrs = a.attributes as Record<string, string | null>;
+      const step = newStep(a.txId, "set_attributes");
+      withMutation(() => {
+        for (const [k, v] of Object.entries(attrs)) {
+          try {
+            setAttr(step, el, k, v === null ? null : String(v));
+          } catch (e) {
+            undoStep(step);
+            throw new ToolError("invalid_args", `attribute ${k}: ${String((e as Error).message).slice(0, 100)}`);
+          }
+        }
+      });
+      commit(step);
+      return { stepId: step.id, set: Object.keys(attrs).length };
+    },
+
+    add_css: (a) => {
+      const st = document.createElement("style");
+      st.setAttribute(GEN_ATTR, "css");
+      st.textContent = String(a.css ?? "");
+      const step = newStep(a.txId, "add_css");
+      withMutation(() => {
+        (document.head || document.documentElement).appendChild(st);
+        step.patches.push({ kind: "insert", node: st });
+      });
+      commit(step);
+      return { stepId: step.id, rules: st.sheet ? st.sheet.cssRules.length : null };
+    },
+
+    read_text: (a) => {
+      const el = a.ref ? resolve(a.ref) : document.body;
+      const raw = typeof (el as HTMLElement).innerText === "string" ? (el as HTMLElement).innerText : el.textContent || "";
+      const text = raw.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+      const offset = Math.max(0, Number(a.offset) || 0);
+      const limit = Math.max(100, Math.min(Number(a.limit) || 8000, 30000));
+      const part = text.slice(offset, offset + limit);
+      return { text: part, offset, total: text.length, nextOffset: offset + part.length < text.length ? offset + part.length : null };
+    },
+
+    tag_target: (a) => {
+      const el = resolve(a.ref);
+      const token = `t${generation}${++targetCounter}`;
+      withMutation(() => el.setAttribute("data-wma-target", token));
+      return { selector: `[data-wma-target="${token}"]`, token, tag: el.tagName.toLowerCase(), text: visibleText(el, 80) };
+    },
+
+    clear_target: (a) => {
+      const el = document.querySelector(`[data-wma-target="${String(a.token).replace(/[^a-z0-9]/gi, "")}"]`);
+      if (el) withMutation(() => el.removeAttribute("data-wma-target"));
+      return { cleared: !!el };
     },
 
     observe: (a) => {
@@ -921,6 +1158,15 @@ function install(key: string): boolean {
               linksOriginal: g.links,
               fpChanged: g.originalOrder.filter((i) => fingerprint(i) !== originalFp.get(i)).length,
             });
+          } else if (q.type === "count") {
+            const root = q.ref ? resolve(q.ref) : document.body;
+            out.push({ ok: true, count: countMatches(root, buildPattern(String(q.needle || ""), q.regex === true, q.caseSensitive !== false)) });
+          } else if (q.type === "attrs") {
+            const el = resolve(q.ref);
+            out.push({ ok: true, attrs: Object.fromEntries(((q.names as string[]) || []).slice(0, 40).map((n) => [n, el.getAttribute(n)])) });
+          } else if (q.type === "text") {
+            const el = q.ref ? resolve(q.ref) : document.body;
+            out.push({ ok: true, text: clean(sourceText(el), 20000) });
           } else if (q.type === "table") {
             const el = resolve(q.ref);
             const rows = Array.from(el.querySelectorAll("tbody tr")).map((tr) => Array.from(tr.children).map((td) => ({ text: td.textContent || "", href: td.querySelector("a")?.getAttribute("href") ?? null })));
@@ -944,9 +1190,12 @@ function install(key: string): boolean {
         if (!s) return { stepId: id, intact: false, reason: "unknown step" };
         if (s.status === "undone") return { stepId: id, intact: false, reason: "undone" };
         for (const p of s.patches) {
+          if (p.kind === "style" && !p.el.isConnected && detachedByUs(p.el)) continue;
           if (p.kind === "style" && (!p.el.isConnected || p.el.style.getPropertyValue(p.prop) !== p.next)) return { stepId: id, intact: false, reason: "styled element replaced or changed by the page" };
-          if (p.kind === "insert" && !p.node.isConnected) return { stepId: id, intact: false, reason: "inserted node removed by the page" };
-          if (p.kind === "attr" && !p.el.isConnected) return { stepId: id, intact: false, reason: "element replaced by the page" };
+          if (p.kind === "insert" && !p.node.isConnected && !detachedByUs(p.node)) return { stepId: id, intact: false, reason: "inserted node removed by the page" };
+          if (p.kind === "attr" && !p.el.isConnected && !detachedByUs(p.el)) return { stepId: id, intact: false, reason: "element replaced by the page" };
+          if (p.kind === "text" && !detachedByUs(p.node) && (!p.node.isConnected || p.node.nodeValue !== p.next)) return { stepId: id, intact: false, reason: "edited text replaced by the page" };
+          if (p.kind === "children" && !p.el.isConnected && !detachedByUs(p.el)) return { stepId: id, intact: false, reason: "edited element replaced by the page" };
           if (p.kind === "order") {
             const cur = Array.from(p.parent.childNodes);
             if (!p.parent.isConnected || cur.length !== p.next.length || cur.some((n, i) => n !== p.next[i])) return { stepId: id, intact: false, reason: "list re-rendered by the page" };

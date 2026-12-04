@@ -3,7 +3,8 @@
 import type { Page } from "playwright-core";
 import { randomBytes } from "node:crypto";
 import { callRuntime } from "../runtime/bridge";
-import { TOOL_SCHEMAS, MUTATING, type ToolName, type AssertionT, type WhereT } from "./schemas";
+import { TOOL_SCHEMAS, MUTATING, UNJOURNALED, type ToolName, type AssertionT, type WhereT } from "./schemas";
+import { checkUrlSyntax, normalizeUrlInput } from "../security/urls";
 import { calculateUnitPrices, parsePrice, parseQuantity, type TargetUnit } from "./units";
 
 export interface ToolResult { ok: boolean; data?: unknown; error?: { code: string; message: string }; warnings?: string[] }
@@ -29,6 +30,10 @@ export interface RunState {
   profile: PageProfile;
   /** Tool calls that succeeded, with ref-free arguments, for recipe generalization. */
   usedSteps: { tool: string; args: Record<string, unknown> }[];
+  /** Actions with effects the journal cannot undo (scripts, clicks, typing, navigation). */
+  unjournaled: { tool: string; summary: string }[];
+  /** Set when the page navigated during the run (journal steps of the old document are gone). */
+  navigated: boolean;
 }
 export interface PageProfile {
   title: string | null;
@@ -41,7 +46,7 @@ export interface PageProfile {
 }
 
 export function newRunState(txId: string): RunState {
-  return { txId, datasets: new Map(), calcs: new Map(), steps: [], verifications: [], baseline: null, usedSteps: [], profile: { title: null, url: null, hasMainContent: null, landmarks: null, distractionCandidates: null, groups: [], extractedFields: [] } };
+  return { txId, datasets: new Map(), calcs: new Map(), steps: [], verifications: [], baseline: null, usedSteps: [], unjournaled: [], navigated: false, profile: { title: null, url: null, hasMainContent: null, landmarks: null, distractionCandidates: null, groups: [], extractedFields: [] } };
 }
 
 const sid = (p: string) => `${p}_${randomBytes(5).toString("hex")}`;
@@ -104,7 +109,10 @@ export class ToolExecutor {
 
   async execute(name: string, rawArgs: unknown): Promise<ToolResult> {
     if (!(name in TOOL_SCHEMAS) || name === "finish") return err("unknown_tool", `Unknown tool ${name}`);
-    const parsed = TOOL_SCHEMAS[name as ToolName].safeParse(rawArgs ?? {});
+    // Models often send "" or null for optional refs; treat that as "not given".
+    const cleaned = rawArgs && typeof rawArgs === "object" ? { ...(rawArgs as Record<string, unknown>) } : {};
+    for (const k of ["ref", "within", "groupRef"]) if (cleaned[k] === "" || cleaned[k] === null) delete cleaned[k];
+    const parsed = TOOL_SCHEMAS[name as ToolName].safeParse(cleaned);
     if (!parsed.success) {
       return err("invalid_args", parsed.error.issues.slice(0, 5).map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; "));
     }
@@ -205,20 +213,19 @@ export class ToolExecutor {
       }
 
       case "hide_elements": {
-        const r = await this.rt<{ stepId: string }>("hide_elements", { refs: a.refs, userExplicitlyRequested: a.userExplicitlyRequested === true, txId: tx });
+        const r = await this.rt<{ stepId: string }>("hide_elements", { refs: a.refs, txId: tx });
         if (!r.ok) return r;
-        return this.autoVerify(name, r.data.stepId, `hid ${a.refs.length} element(s)`, [
-          ...a.refs.map((ref: string) => ({ type: "hidden", ref }) as AssertionT),
-          { type: "protected_visible" },
-        ]);
+        return this.autoVerify(name, r.data.stepId, `hid ${a.refs.length} element(s)`, a.refs.slice(0, 50).map((ref: string) => ({ type: "hidden", ref }) as AssertionT));
       }
 
       case "set_styles": {
-        const r = await this.rt<{ stepId: string; contrastAfter: number[] }>("set_styles", { refs: a.refs, styles: a.styles, txId: tx });
+        const r = await this.rt<{ stepId: string; contrastAfter: number[]; rejected: string[] }>("set_styles", { refs: a.refs, styles: a.styles, important: a.important, txId: tx });
         if (!r.ok) return r;
-        const checks: AssertionT[] = [{ type: "protected_visible" }, { type: "source_unchanged", refs: a.refs }];
+        const checks: AssertionT[] = [];
         if (a.styles["font-size"]?.endsWith("px")) checks.push(...a.refs.slice(0, 10).map((ref: string) => ({ type: "style", ref, property: "font-size", equals: a.styles["font-size"] }) as AssertionT));
-        return this.autoVerify(name, r.data.stepId, `styled ${a.refs.length} element(s): ${Object.keys(a.styles).join(", ")}`, checks, { contrastAfter: r.data.contrastAfter });
+        const res = await this.autoVerify(name, r.data.stepId, `styled ${a.refs.length} element(s): ${Object.keys(a.styles).join(", ")}`, checks, { contrastAfter: r.data.contrastAfter });
+        if (r.data.rejected?.length) res.warnings = [`browser ignored invalid values for: ${r.data.rejected.join(", ")}`];
+        return res;
       }
 
       case "add_labels": {
@@ -230,12 +237,11 @@ export class ToolExecutor {
           items = c.result.rows.map((r) => ({ ref: r.ref, text: r.label ?? `Unit price: not comparable (${r.reason})`.slice(0, 120) }));
           checks = [{ type: "labels_present", calcId: a.calcId }];
         } else {
-          items = a.items.map((i: { ref: string; text: string }) => ({ ref: i.ref, text: `✦ ${i.text}` }));
+          items = a.items.map((i: { ref: string; text: string }) => ({ ref: i.ref, text: i.text }));
           checks = [];
         }
         const r = await this.rt<{ stepId: string }>("add_labels", { items, txId: tx });
         if (!r.ok) return r;
-        checks.push({ type: "source_unchanged", refs: items.map((i) => i.ref) }, { type: "protected_visible" });
         return this.autoVerify(name, r.data.stepId, `added ${items.length} label(s)`, checks);
       }
 
@@ -258,7 +264,7 @@ export class ToolExecutor {
         }
         const r = await this.rt<{ stepId: string }>("reorder_group", { groupRef: a.groupRef, orderedRefs: ordered, txId: tx });
         if (!r.ok) return r;
-        const checks: AssertionT[] = [{ type: "source_unchanged", groupRef: a.groupRef }, { type: "protected_visible" }];
+        const checks: AssertionT[] = [];
         if ("calcId" in a && a.direction !== "desc") checks.push({ type: "sorted_by_unit_price", groupRef: a.groupRef, calcId: a.calcId });
         return this.autoVerify(name, r.data.stepId, `reordered ${ordered.length} items`, checks, { order: ordered }, { groupRef: a.groupRef, expectedOrder: ordered });
       }
@@ -276,7 +282,7 @@ export class ToolExecutor {
         } else visible = a.visibleRefs;
         const r = await this.rt<{ stepId: string; shown: number; hidden: number; total: number }>("filter_group", { groupRef: a.groupRef, visibleRefs: visible, txId: tx });
         if (!r.ok) return r;
-        const checks: AssertionT[] = [...visible.slice(0, 50).map((ref) => ({ type: "visible", ref }) as AssertionT), { type: "source_unchanged", groupRef: a.groupRef }, { type: "protected_visible" }];
+        const checks: AssertionT[] = visible.slice(0, 50).map((ref) => ({ type: "visible", ref }) as AssertionT);
         return this.autoVerify(name, r.data.stepId, `filtered group: ${r.data.shown} shown, ${r.data.hidden} hidden of ${r.data.total}`, checks, r.data);
       }
 
@@ -323,13 +329,145 @@ export class ToolExecutor {
             if (h.ok) hideStep = h.data.stepId;
           }
         }
-        const v = await this.autoVerify(name, r.data.stepId, `rendered table with ${rows.length} rows`, [{ type: "table_rows", tableRef: r.data.tableRef, expected: rows.length }, { type: "protected_visible" }], { tableRef: r.data.tableRef, rows: rows.length, originalHidden: !!hideStep }, undefined, { rows, columns: columns.map((c: { key: string }) => c.key) });
+        const v = await this.autoVerify(name, r.data.stepId, `rendered table with ${rows.length} rows`, [{ type: "table_rows", tableRef: r.data.tableRef, expected: rows.length }], { tableRef: r.data.tableRef, rows: rows.length, originalHidden: !!hideStep }, undefined, { rows, columns: columns.map((c: { key: string }) => c.key) });
         if (hideStep) {
           if (v.ok) this.state.steps.push({ stepId: hideStep, tool: "hide_elements", summary: "hid original list (table replaces it)", verified: true });
           else await this.rt("undo_steps", { stepIds: [hideStep] });
         }
         return v;
       }
+
+      case "replace_text": {
+        const r = await this.rt<{ stepId: string; replaced: number; truncatedAtMax: boolean; samples: unknown[] }>("replace_text", { ...a, txId: tx });
+        if (!r.ok) return r;
+        const checks: AssertionT[] = [];
+        if (a.replace.trim() && !a.regex) checks.push({ type: "text_count", ref: a.ref, text: a.replace.slice(0, 200), caseSensitive: true, expected: -1 });
+        return this.autoVerify(name, r.data.stepId, `replaced ${r.data.replaced} occurrence(s)`, checks, { replaced: r.data.replaced, truncatedAtMax: r.data.truncatedAtMax, samples: r.data.samples });
+      }
+
+      case "set_text":
+      case "set_html": {
+        const r = await this.rt<{ stepId: string; childRefs?: string[] }>(name, { ...a, txId: tx });
+        if (!r.ok) return r;
+        const checks: AssertionT[] = name === "set_text" && a.text.trim() ? [{ type: "text_count", ref: a.ref, text: a.text.slice(0, 200), caseSensitive: true, expected: -1 }] : [];
+        return this.autoVerify(name, r.data.stepId, name === "set_text" ? "replaced element text" : "replaced element HTML", checks, r.data.childRefs ? { childRefs: r.data.childRefs } : undefined);
+      }
+
+      case "insert_html": {
+        const r = await this.rt<{ stepId: string; insertedRefs: string[] }>("insert_html", { ...a, txId: tx });
+        if (!r.ok) return r;
+        return this.autoVerify(name, r.data.stepId, `inserted ${r.data.insertedRefs.length} element(s)`, [], { insertedRefs: r.data.insertedRefs });
+      }
+
+      case "remove_elements": {
+        const r = await this.rt<{ stepId: string; removed: number }>("remove_elements", { ...a, txId: tx });
+        if (!r.ok) return r;
+        return this.autoVerify(name, r.data.stepId, `removed ${r.data.removed} element(s)`, a.refs.slice(0, 50).map((ref: string) => ({ type: "removed", ref }) as AssertionT));
+      }
+
+      case "set_attributes":
+      case "add_css": {
+        const r = await this.rt<{ stepId: string }>(name, { ...a, txId: tx });
+        if (!r.ok) return r;
+        return this.autoVerify(name, r.data.stepId, name === "add_css" ? "added stylesheet" : `set ${Object.keys(a.attributes).length} attribute(s)`, [], r.data);
+      }
+
+      case "read_text":
+        return this.rt(name, a);
+
+      case "run_script": {
+        const page = this.page;
+        const src = `(async () => { ${a.code}\n})()`;
+        let value: unknown;
+        try {
+          value = await Promise.race([
+            page.evaluate(`(async () => { try { const __v = await ${src}; return JSON.stringify(__v === undefined ? null : __v); } catch (e) { return JSON.stringify({ __error: String(e && e.stack || e).slice(0, 800) }); } })()`),
+            new Promise((_, rej) => setTimeout(() => rej(new Error("script timed out after 20s")), 20_000)),
+          ]);
+        } catch (e) {
+          return err("script_error", String((e as Error).message).split("\n")[0]!.slice(0, 500));
+        }
+        const text = typeof value === "string" ? value : "null";
+        if (text.startsWith('{"__error"')) return err("script_error", (JSON.parse(text) as { __error: string }).__error);
+        this.state.unjournaled.push({ tool: name, summary: "ran script" });
+        return { ok: true, data: { result: text.length > 20_000 ? text.slice(0, 20_000) + "…(truncated)" : JSON.parse(text) }, warnings: ["script effects are not undoable"] };
+      }
+
+      case "click":
+      case "type_text": {
+        const t = await this.rt<{ selector: string; token: string; tag: string; text: string }>("tag_target", { ref: a.ref });
+        if (!t.ok) return t;
+        const page = this.page;
+        const before = page.url();
+        const loc = page.locator(t.data.selector).first();
+        try {
+          if (name === "click") await loc.click({ timeout: 8_000 });
+          else {
+            if (a.clear !== false) await loc.fill(a.text, { timeout: 8_000 });
+            else await loc.pressSequentially(a.text, { timeout: 15_000 });
+            if (a.pressEnter) await loc.press("Enter", { timeout: 5_000 });
+          }
+        } catch (e) {
+          await this.rt("clear_target", { token: t.data.token });
+          return err("action_failed", String((e as Error).message).split("\n")[0]!.slice(0, 300));
+        }
+        const nav = await this.settle(before);
+        if (!nav) await this.rt("clear_target", { token: t.data.token });
+        const what = name === "click" ? `clicked ${t.data.tag} "${t.data.text.slice(0, 40)}"` : `typed into ${t.data.tag}`;
+        this.state.unjournaled.push({ tool: name, summary: what });
+        return { ok: true, data: { summary: what, navigated: nav, url: nav ? this.safeUrl() : undefined, note: nav ? "page changed: refs are stale, call inspect_page" : undefined } };
+      }
+
+      case "press_key": {
+        const before = this.page.url();
+        try {
+          await this.page.keyboard.press(a.key);
+        } catch (e) {
+          return err("action_failed", String((e as Error).message).split("\n")[0]!.slice(0, 300));
+        }
+        const nav = await this.settle(before);
+        this.state.unjournaled.push({ tool: name, summary: `pressed ${a.key}` });
+        return { ok: true, data: { summary: `pressed ${a.key}`, navigated: nav } };
+      }
+
+      case "scroll": {
+        if (a.ref) {
+          const t = await this.rt<{ selector: string; token: string }>("tag_target", { ref: a.ref });
+          if (!t.ok) return t;
+          await this.page.locator(t.data.selector).first().scrollIntoViewIfNeeded({ timeout: 5_000 }).catch(() => {});
+          await this.rt("clear_target", { token: t.data.token });
+        } else await this.page.evaluate(`window.scrollTo({ left: 0, top: ${Number(a.y) || 0}, behavior: "instant" })`);
+        await this.page.waitForTimeout(300);
+        return { ok: true, data: { summary: "scrolled", scrollY: await this.page.evaluate("Math.round(window.scrollY)") } };
+      }
+
+      case "navigate":
+      case "go_back":
+      case "go_forward":
+      case "reload": {
+        const page = this.page;
+        const before = page.url();
+        try {
+          if (name === "navigate") {
+            const chk = checkUrlSyntax(normalizeUrlInput(a.url));
+            if (!chk.ok) return err("url_rejected", chk.reason);
+            await page.goto(chk.url.href, { waitUntil: "domcontentloaded", timeout: 25_000 });
+          } else if (name === "go_back") await page.goBack({ waitUntil: "domcontentloaded", timeout: 20_000 });
+          else if (name === "go_forward") await page.goForward({ waitUntil: "domcontentloaded", timeout: 20_000 });
+          else await page.reload({ waitUntil: "domcontentloaded", timeout: 25_000 });
+        } catch (e) {
+          return err("navigation_failed", String((e as Error).message).split("\n")[0]!.slice(0, 300));
+        }
+        await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {});
+        const nav = name === "reload" || page.url() !== before;
+        if (nav) this.markNavigated();
+        this.state.unjournaled.push({ tool: name, summary: `${name} → ${this.safeUrl()}` });
+        return { ok: true, data: { summary: `${name}: ${this.safeUrl()}`, title: await page.title().catch(() => ""), navigated: nav, note: "refs are stale; call inspect_page" } };
+      }
+
+      case "wait":
+        await this.page.waitForTimeout(a.ms);
+        return { ok: true, data: { waited: a.ms } };
 
       case "verify": {
         const results = await this.runAssertions(a.assertions, "verify");
@@ -372,6 +510,30 @@ export class ToolExecutor {
     if (name !== "verify") this.state.usedSteps.push({ tool: name, args: keep });
   }
 
+  private safeUrl(): string {
+    const u = this.page.url();
+    return u.length > 300 ? u.slice(0, 300) + "…" : u;
+  }
+
+  /** The old document's journal is gone after navigation; steps can no longer be checked or undone. */
+  private markNavigated() {
+    this.state.navigated = true;
+    this.state.steps = [];
+    this.state.baseline = null;
+  }
+
+  /** After a user-like action: wait briefly for navigation or re-render. Returns true if the URL changed. */
+  private async settle(before: string): Promise<boolean> {
+    await this.page.waitForTimeout(400);
+    await this.page.waitForLoadState("domcontentloaded", { timeout: 8_000 }).catch(() => {});
+    const nav = this.page.url() !== before;
+    if (nav) {
+      await this.page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {});
+      this.markNavigated();
+    }
+    return nav;
+  }
+
   private async groupParentRef(groupRef: string): Promise<string | null> {
     const g = await this.rt<{ groups: { groupRef: string; parentRef: string }[] }>("find_repeated_groups", { limit: 10 });
     if (!g.ok) return null;
@@ -408,6 +570,22 @@ export class ToolExecutor {
           const actual = o.ok && o.data[0]?.ok ? String(o.data[0].style[c.property]) : null;
           const norm = (s: string | null) => (s ?? "").replace(/\s+/g, "").replace(/"/g, "").toLowerCase();
           push(`style(${c.ref}).${c.property}`, norm(actual) === norm(c.equals), c.equals, actual);
+          break;
+        }
+        case "text_count": {
+          const o = await this.rt<any[]>("observe", { queries: [{ type: "count", ref: c.ref, needle: c.text, regex: c.regex, caseSensitive: c.caseSensitive }] });
+          const ob = o.ok ? o.data[0] : null;
+          const n = ob?.ok ? (ob.count as number) : null;
+          // expected -1 = "at least once" (used by automatic checks after an edit)
+          const pass = n !== null && (c.expected === -1 ? n >= 1 : n === c.expected);
+          push(`text_count(${JSON.stringify(c.text.slice(0, 40))})`, pass, c.expected === -1 ? ">= 1" : c.expected, n ?? ob?.error ?? "error");
+          break;
+        }
+        case "removed": {
+          const o = await this.rt<any[]>("observe", { queries: [{ type: "element", ref: c.ref }] });
+          const ob = o.ok ? o.data[0] : null;
+          const gone = !!ob && !ob.ok && ob.error === "stale_ref";
+          push(`removed(${c.ref})`, gone, "not in document", gone ? "not in document" : ob?.ok ? "still present" : ob?.error ?? "error");
           break;
         }
         case "labels_present": {
@@ -522,4 +700,8 @@ export class ToolExecutor {
 
 export function isMutating(name: string) {
   return MUTATING.has(name as ToolName);
+}
+
+export function isUnjournaled(name: string) {
+  return UNJOURNALED.has(name as ToolName);
 }

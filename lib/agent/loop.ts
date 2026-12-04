@@ -7,7 +7,7 @@ import { TOOL_SCHEMAS, TOOL_DESCRIPTIONS, TOOL_NAMES, type ToolName } from "../t
 import { ToolExecutor, newRunState, isMutating, type RunState, type StepRecord, type VerificationRecord } from "../tools/executor";
 import { callRuntime } from "../runtime/bridge";
 
-export type RunStatus = "verified" | "no_change" | "needs_clarification" | "refused" | "failed" | "partial";
+export type RunStatus = "verified" | "applied" | "no_change" | "needs_clarification" | "refused" | "failed" | "partial";
 
 export interface RunEvent {
   type: "started" | "model" | "tool_started" | "tool_result" | "verification" | "final" | "error";
@@ -148,7 +148,7 @@ export async function runAgent(opts: {
         messages.push({ role: "user", content: "Use the tools to act, then call finish. Do not reply with plain text only." });
         continue;
       }
-      finish = { outcome: "done", summary: completion.text.slice(0, 1200) || "Model ended without calling finish." };
+      finish = { outcome: "done", summary: completion.text.slice(0, 4000) || "Model ended without calling finish." };
       stopReason = "model replied without tools twice";
       break;
     }
@@ -204,8 +204,8 @@ export async function runAgent(opts: {
     }
   }
 
-  // ---- final status (decided by verified tool outcomes, never by model opinion alone) ----
-  let rolledBack = false;
+  // ---- final status (decided by tool outcomes and a fresh DOM check, never by model opinion alone) ----
+  const rolledBack = false;
   let status: RunStatus;
   let message = finish?.summary ?? "";
   const stepIds = state.steps.map((s) => s.stepId);
@@ -214,38 +214,32 @@ export async function runAgent(opts: {
     const st = await callRuntime<{ stepId: string; intact: boolean; reason?: string }[]>(opts.page, opts.runtimeKey, "step_status", { stepIds });
     const broken = st.ok ? st.data.filter((x) => !x.intact) : [];
     if (!st.ok || broken.length) {
+      // a navigation clears steps, so anything left here belongs to the current document
       intact = false;
       message += ` [Server check: ${st.ok ? broken.length + " change(s) no longer present: " + broken.map((b) => b.reason).join("; ") : "could not read page state (" + st.error.code + ")"}]`;
     }
   }
-  const failedStop = !finish && stepIds.length > 0;
-  if (failedStop || !intact) {
-    if (stepIds.length) {
-      const u = await callRuntime<{ ok: boolean }[]>(opts.page, opts.runtimeKey, "undo_steps", { stepIds });
-      rolledBack = u.ok;
-    }
-    status = "failed";
-    const why = !intact && finish ? "The page re-rendered and removed changes after they were verified (common on pages that refresh their lists)" : stopReason || "changes did not persist";
-    const tip = !intact ? " Tip: ask for the result as a table — an agent-built table sits outside the list the site keeps redrawing." : "";
-    message = `${why}. ${rolledBack ? "Remaining changes from this run were rolled back." : "Rollback could not be confirmed; use Reset."}${tip}${message ? " Details: " + message : ""}`;
-    state.steps = [];
-  } else if (!finish) {
-    status = "failed";
-    message = `Stopped: ${stopReason}. No changes were made.`;
+  const acted = stepIds.length > 0 || state.unjournaled.length > 0;
+  if (!finish) {
+    status = acted ? "partial" : "failed";
+    message = `Stopped: ${stopReason}. ${acted ? "Changes made so far were kept (use Undo to revert journaled edits)." : "No changes were made."}${message ? " " + message : ""}`;
+  } else if (!intact) {
+    status = "partial";
+    message += " The page re-rendered and replaced some edits; try again or use add_css/insert_html which survive re-renders better.";
   } else if (finish.outcome === "needs_clarification") {
     status = "needs_clarification";
   } else if (finish.outcome === "cannot_do") {
-    status = stepIds.length ? "partial" : "refused";
+    status = acted ? "partial" : "refused";
   } else if (stepIds.length && lastVerifyFailed) {
     status = "partial";
-    message += " [Server check: the final verify call reported failed assertions, so this run is not marked verified.]";
+    message += " [Server check: the final verify call reported failed assertions.]";
   } else {
-    status = stepIds.length ? "verified" : "no_change";
+    status = stepIds.length ? "verified" : state.unjournaled.length ? "applied" : "no_change";
   }
 
   const summary: RunSummary = {
     status,
-    message: message.trim().slice(0, 1500),
+    message: message.trim().slice(0, 4000),
     question: finish?.question,
     steps: state.steps,
     verifications: state.verifications,

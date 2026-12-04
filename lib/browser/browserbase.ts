@@ -11,7 +11,7 @@ import { installGuard } from "./guard";
 export class BrowserbaseAdapter implements BrowserAdapter {
   readonly kind = "browserbase" as const;
   private bb: Browserbase;
-  constructor(private apiKey: string, private projectId: string, private approvedDomains: string[], private ttlSec: number, private riskPolicyId?: string) {
+  constructor(private apiKey: string, private projectId: string, private ttlSec: number, private riskPolicyId?: string) {
     this.bb = new Browserbase({ apiKey });
   }
 
@@ -24,7 +24,7 @@ export class BrowserbaseAdapter implements BrowserAdapter {
     const context = browser.contexts()[0];
     if (!context) throw new BrowserGoneError("No browser context");
     // Routes are per-connection; re-install on every connect so every request this connection sees is checked.
-    await installGuard(context, { approvedDomains: this.approvedDomains, allowFixtures: true }, { blocked: [] });
+    await installGuard(context, { allowFixtures: true }, { blocked: [] });
     const cdp = await browser.newBrowserCDPSession();
     await cdp.send("Browser.setDownloadBehavior", { behavior: "deny" }).catch(() => {});
     const page = context.pages()[0] ?? (await context.newPage());

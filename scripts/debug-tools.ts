@@ -3,7 +3,7 @@ import { LocalAdapter } from "../lib/browser/local";
 import { callRuntime } from "../lib/runtime/bridge";
 import { FIXTURE_ORIGIN } from "../lib/security/urls";
 async function main() {
-  const a = new LocalAdapter([]);
+  const a = new LocalAdapter();
   const { handle } = await a.open(`${FIXTURE_ORIGIN}/${process.argv[2]}`);
   const K = "__wma_" + "aa".repeat(12);
   await a.withPage(handle, async (p) => {

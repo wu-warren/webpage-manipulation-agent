@@ -5,7 +5,8 @@ import { getConfig, ConfigError } from "../config";
 import { getStore } from "../store";
 import { getBrowserAdapter } from "../browser";
 import { BrowserGoneError } from "../browser/adapter";
-import { checkUrlSyntax, hostResolvesPublic, redactUrl, FIXTURE_ORIGIN } from "../security/urls";
+import { checkUrlSyntax, hostResolvesPublic, redactUrl, normalizeUrlInput } from "../security/urls";
+import type { Page } from "playwright-core";
 import { callRuntime } from "../runtime/bridge";
 import { runAgent, type RunEvent, type RunSummary } from "../agent/loop";
 import { getProvider } from "../agent/providers";
@@ -26,7 +27,7 @@ export interface SessionRecord {
   handle: string; // provider session id — server only
   runtimeKey: string; // secret in-page runtime property name — server only
   adapter: "local" | "browserbase";
-  url: string; // redacted
+  url: string; // current page URL (owner-only; redacted before export)
   title: string;
   fixture: boolean;
   createdAt: string;
@@ -140,7 +141,8 @@ async function destroy(s: SessionRecord) {
 export async function createSession(ownerId: string, ipHash: string, rawUrl: string): Promise<PublicSession> {
   guardEnabled();
   const cfg = getConfig();
-  const chk = checkUrlSyntax(rawUrl, cfg.approvedDomains);
+  void cfg;
+  const chk = checkUrlSyntax(normalizeUrlInput(rawUrl));
   if (!chk.ok) throw new HttpError(400, "url_rejected", chk.reason);
   if (!chk.fixture && !(await hostResolvesPublic(chk.url.hostname))) throw new HttpError(400, "url_rejected", "Host does not resolve to a public address");
   await rateLimit(ownerId, ipHash, "session");
@@ -164,7 +166,7 @@ export async function createSession(ownerId: string, ipHash: string, rawUrl: str
     throw new HttpError(502, "open_failed", (e as Error).message.slice(0, 200));
   }
   // redirects are re-checked: the final document must still be allowed
-  const fin = checkUrlSyntax(opened.finalUrl, cfg.approvedDomains);
+  const fin = checkUrlSyntax(opened.finalUrl);
   if (!fin.ok) {
     await adapter.close(opened.handle);
     throw new HttpError(400, "redirect_rejected", `Page redirected to a disallowed location: ${fin.reason}`);
@@ -176,7 +178,7 @@ export async function createSession(ownerId: string, ipHash: string, rawUrl: str
     handle: opened.handle,
     runtimeKey: "__wma_" + randomBytes(16).toString("hex"),
     adapter: adapter.kind,
-    url: chk.fixture ? opened.finalUrl.split("?")[0]! : redactUrl(opened.finalUrl),
+    url: opened.finalUrl.slice(0, 2048),
     title: opened.title.slice(0, 200),
     fixture: chk.fixture,
     createdAt: new Date().toISOString(),
@@ -199,7 +201,7 @@ export async function screenshot(id: string, ownerId: string): Promise<Uint8Arra
   const adapter = await getBrowserAdapter();
   try {
     return await adapter.withPage(s.handle, async (page) => {
-      const h = await page.evaluate("Math.min(document.documentElement.scrollHeight, 3200)").catch(() => 900) as number;
+      const h = await page.evaluate("Math.min(document.documentElement.scrollHeight, 6000)").catch(() => 900) as number;
       return new Uint8Array(await page.screenshot({ type: "jpeg", quality: 70, fullPage: true, clip: { x: 0, y: 0, width: 1280, height: Math.max(400, h) }, animations: "disabled", timeout: 15_000 }));
     });
   } catch (e) {
@@ -264,18 +266,17 @@ export async function executeRun(prep: Awaited<ReturnType<typeof prepareRun>>, i
       const state = newRunState(txId);
       if (chosen.length) emit({ type: "model", at: Date.now(), round: 0, text: `Recipe hints (OKF): ${chosen.map((r) => `${r.title} [${r.origin}]`).join(", ")}`, toolCalls: [] });
       let summary: RunSummary;
+      let pageNow: { url: string; title: string } | null = null;
       try {
         summary = await adapter.withPage(s.handle, async (page) => {
-          // If page script navigated away (blocked -> browser error page) or to another document, restore the
-          // approved original. Earlier edits are lost with the old document; say so instead of pretending.
-          const cur = page.url();
-          const ok = cur.split(/[?#]/)[0] === s.url || checkUrlSyntax(cur, getConfig().approvedDomains).ok;
-          if (!ok || cur.startsWith("chrome-error:")) {
-            await page.goto(s.url, { waitUntil: "domcontentloaded", timeout: 20_000 });
+          // A blocked/failed load leaves Chromium's error page: go back to the last known URL.
+          if (page.url().startsWith("chrome-error:")) {
+            await page.goto(s.url, { waitUntil: "domcontentloaded", timeout: 20_000 }).catch(() => {});
             for (const t of s.transactions) t.undone = true;
-            emit({ type: "model", at: Date.now(), round: 0, text: "The page had navigated away from the approved URL; reloaded the original. Earlier edits were discarded.", toolCalls: [] });
           }
-          return runAgent({ page, runtimeKey: s.runtimeKey, txId, instruction, recipeHints: chosen.map(recipeHint), provider, limits: L, emit, signal, state });
+          const out = await runAgent({ page, runtimeKey: s.runtimeKey, txId, instruction, recipeHints: chosen.map(recipeHint), provider, limits: L, emit, signal, state });
+          pageNow = { url: page.url(), title: await page.title().catch(() => "") };
+          return out;
         });
       } catch (e) {
         if (e instanceof BrowserGoneError) {
@@ -285,6 +286,9 @@ export async function executeRun(prep: Awaited<ReturnType<typeof prepareRun>>, i
         throw e;
       }
       const fresh = (await getStore().get<SessionRecord>(K.session(s.id))) ?? s;
+      if (state.navigated) for (const t of fresh.transactions) t.undone = true;
+      if (pageNow) applyPage(fresh, pageNow);
+      touch(fresh);
       fresh.transactions.push({ id: txId, runId, instruction: instruction.slice(0, 300), status: summary.status, stepIds: summary.steps.map((x) => x.stepId), createdAt: new Date().toISOString(), undone: false });
       const run: ExportRun = {
         runId, at: new Date().toISOString(), instruction: instruction.slice(0, 600), status: summary.status, message: summary.message, model: summary.model, isMock: summary.isMock,
@@ -294,7 +298,7 @@ export async function executeRun(prep: Awaited<ReturnType<typeof prepareRun>>, i
       fresh.runs.push(run);
       await save(fresh);
       // remember the owner's latest verified recipe (sanitized, ref-free) for reuse on another page
-      const rc = recipeConcept(run, fresh.url);
+      const rc = recipeConcept(run, redactUrl(fresh.url));
       if (rc) await getStore().set(K.ownerRecipe(s.ownerId), { path: rc.path, text: rc.text, title: `${rc.path.split("/").pop()} (from ${fresh.title.slice(0, 40)})` }, 3600 * 6);
       return summary;
     },
@@ -328,7 +332,7 @@ export async function deleteSession(id: string, ownerId: string) {
 
 export async function exportBundle(id: string, ownerId: string): Promise<Uint8Array> {
   const s = await loadOwned(id, ownerId);
-  const files = buildBundle({ pageUrl: s.url, pageTitle: s.title, runs: s.runs, exportedAt: new Date().toISOString() });
+  const files = buildBundle({ pageUrl: redactUrl(s.url), pageTitle: s.title, runs: s.runs, exportedAt: new Date().toISOString() });
   return zipBundle(files);
 }
 
@@ -343,14 +347,98 @@ export async function importRecipe(id: string, ownerId: string, markdown: string
   return { title: r.recipe.title, steps: r.recipe.steps, session: await toPublic(s) };
 }
 
-export function fixtureList() {
-  return [
-    { id: "dev/grocery-a.html", label: "Fixture A — coffee product grid (unit prices)" },
-    { id: "heldout/shop-mixed.html", label: "Fixture B — rice list, mixed g/oz/lb/kg (recipe reuse)" },
-    { id: "dev/article-a.html", label: "Fixture — cluttered news article" },
-    { id: "dev/catalog-a.html", label: "Fixture — course catalog" },
-    { id: "heldout/malicious.html", label: "Fixture — page with prompt injection" },
-  ].map((f) => ({ ...f, url: `${FIXTURE_ORIGIN}/${f.id}` }));
+
+function applyPage(s: SessionRecord, p: { url: string; title: string }) {
+  if (p.url && !p.url.startsWith("chrome-error:")) s.url = p.url.slice(0, 2048);
+  s.title = (p.title || s.title).slice(0, 200);
+}
+
+function touch(s: SessionRecord) {
+  s.expiresAt = new Date(Date.now() + ttl() * 1000).toISOString();
+}
+
+async function withSessionPage<T>(s: SessionRecord, fn: (page: Page) => Promise<T>): Promise<T> {
+  const adapter = await getBrowserAdapter();
+  try {
+    return await adapter.withPage(s.handle, fn);
+  } catch (e) {
+    if (e instanceof BrowserGoneError) {
+      await destroy(s);
+      throw new HttpError(410, "expired", "Browser session ended");
+    }
+    throw e;
+  }
+}
+
+export type NavAction = { action: "goto"; url: string } | { action: "back" | "forward" | "reload" };
+
+/** Browser-chrome navigation for the address bar and back/forward/reload buttons. */
+export async function navigateSession(id: string, ownerId: string, nav: NavAction): Promise<PublicSession> {
+  const s = await loadOwned(id, ownerId);
+  let target: string | null = null;
+  if (nav.action === "goto") {
+    const chk = checkUrlSyntax(normalizeUrlInput(nav.url));
+    if (!chk.ok) throw new HttpError(400, "url_rejected", chk.reason);
+    if (!chk.fixture && !(await hostResolvesPublic(chk.url.hostname))) throw new HttpError(400, "url_rejected", "Host does not resolve to a public address");
+    target = chk.url.href;
+  }
+  return withLock(
+    id,
+    async () => {
+      const p = await withSessionPage(s, async (page) => {
+        try {
+          if (target) await page.goto(target, { waitUntil: "domcontentloaded", timeout: 25_000 });
+          else if (nav.action === "back") await page.goBack({ waitUntil: "domcontentloaded", timeout: 20_000 });
+          else if (nav.action === "forward") await page.goForward({ waitUntil: "domcontentloaded", timeout: 20_000 });
+          else await page.reload({ waitUntil: "domcontentloaded", timeout: 25_000 });
+        } catch (e) {
+          throw new HttpError(502, "navigation_failed", (e as Error).message.split("\n")[0]!.slice(0, 200));
+        }
+        await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {});
+        return { url: page.url(), title: await page.title().catch(() => "") };
+      });
+      for (const t of s.transactions) t.undone = true; // the old document and its edits are gone
+      applyPage(s, p);
+      touch(s);
+      await save(s);
+      return toPublic(s);
+    },
+    40,
+  );
+}
+
+export type PageInput = { type: "click"; x: number; y: number } | { type: "scroll"; dy: number } | { type: "key"; key: string } | { type: "text"; text: string };
+
+/** Forward user input from the preview (coordinates are document pixels at 1280px width). */
+export async function inputSession(id: string, ownerId: string, input: PageInput): Promise<{ session: PublicSession; navigated: boolean }> {
+  const s = await loadOwned(id, ownerId);
+  return withLock(
+    id,
+    async () => {
+      const r = await withSessionPage(s, async (page) => {
+        const before = page.url();
+        if (input.type === "click") {
+          // instant: many sites set scroll-behavior:smooth, which would move the page under the click
+          await page.evaluate(`window.scrollTo({ left: 0, top: ${Math.max(0, Math.round(input.y) - 300)}, behavior: "instant" })`);
+          const sy = (await page.evaluate("window.scrollY")) as number;
+          await page.mouse.click(Math.round(input.x), Math.round(input.y - sy));
+        } else if (input.type === "scroll") await page.mouse.wheel(0, input.dy);
+        else if (input.type === "key") await page.keyboard.press(input.key);
+        else await page.keyboard.type(input.text);
+        await page.waitForTimeout(500);
+        await page.waitForLoadState("domcontentloaded", { timeout: 8_000 }).catch(() => {});
+        const navigated = page.url() !== before;
+        if (navigated) await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {});
+        return { navigated, url: page.url(), title: await page.title().catch(() => "") };
+      });
+      if (r.navigated) for (const t of s.transactions) t.undone = true;
+      applyPage(s, r);
+      touch(s);
+      await save(s);
+      return { session: await toPublic(s), navigated: r.navigated };
+    },
+    30,
+  );
 }
 
 export { ConfigError };

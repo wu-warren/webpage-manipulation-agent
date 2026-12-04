@@ -45,7 +45,7 @@ describe("session service", async () => {
   it("rejects oversized instructions and honors the kill switch", async () => {
     const owner = "e".repeat(32);
     const s = await svc.createSession(owner, "ip4", url);
-    await expect(svc.prepareRun(s.id, owner, "ip4", "x".repeat(4001), "req-bigaaaaa", false)).rejects.toMatchObject({ status: 400 });
+    await expect(svc.prepareRun(s.id, owner, "ip4", "x".repeat(20_001), "req-bigaaaaa", false)).rejects.toMatchObject({ status: 400 });
     process.env.WMA_DISABLED = "1";
     await expect(svc.createSession(owner, "ip4", url)).rejects.toMatchObject({ status: 503 });
     delete process.env.WMA_DISABLED;

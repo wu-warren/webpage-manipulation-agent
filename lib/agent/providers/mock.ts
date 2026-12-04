@@ -88,11 +88,11 @@ export class MockScriptedProvider implements ModelProvider {
           const f = results(req.messages, "find_elements")[0]?.data?.matches ?? [];
           if (f.length !== 1) {
             if (f.length === 0) return finish("cannot_do", `I could not find "${term}" on this page.`);
-            const distinct = f.filter((m: any) => !m.protectedReason);
+            const distinct = f.filter((m: any) => !m.landmark);
             if (distinct.length > 1) return finish("needs_clarification", `Found ${f.length} candidates for "${term}".`, `Which one: ${distinct.slice(0, 3).map((m: any) => `"${m.text.slice(0, 40)}"`).join(", ")}?`);
             refs = distinct.map((m: any) => m.ref);
           } else refs = [f[0].ref];
-        } else refs = (page?.distractionCandidates ?? []).filter((d: any) => d.reasons.some((r: string) => r.startsWith("named:") || r === "dialog" || r === "fixed" || r === "sticky")).map((d: any) => d.ref);
+        } else refs = (page?.distractionCandidates ?? []).filter((d: any) => !d.landmark && d.reasons.some((r: string) => r.startsWith("named:") || r === "dialog" || r === "fixed" || r === "sticky")).map((d: any) => d.ref);
         if (last && !last.ok && last.error?.code === "protected") {
           const refused = (last.error.message.match(/e_[a-z0-9]+_\d+/g) ?? []) as string[];
           const prevRefs = (req.messages.filter((m) => m.role === "assistant").flatMap((m) => (m as any).toolCalls).filter((t: any) => t.name === "hide_elements").pop()?.args?.refs ?? []) as string[];

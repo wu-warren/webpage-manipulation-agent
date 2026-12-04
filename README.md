@@ -152,16 +152,18 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | Deterministic unit-price math (decimal prices, unit conversion, multipacks, ranges, incompatible dimensions) | Verified | `npm test` (`tests/unit/units.test.ts`) |
 | Automatic DOM verification after every change, with rollback on failure | Verified | browser tests, eval traces |
 | Session API: ownership, CSRF/origin checks, idempotency, lock, rate limits, kill switch, TTL | Verified (local mode) | `tests/browser/service.test.ts`, curl smoke test |
-| Browser egress policy: allowlist navigation, private/metadata IPs, WebSockets, popups, downloads | Verified (local Chromium) | `tests/browser/security.test.ts`, `tests/unit/security.test.ts` |
+| Browser egress policy: any public site; only private/loopback/metadata addresses blocked (HTTP, WebSockets, popups) | Verified (local Chromium) | `tests/browser/security.test.ts`, `tests/unit/security.test.ts` |
 | OKF: curated recipe retrieval, safe parser, linked bundle export (ZIP), single-recipe import, recipe reuse | Verified | `tests/unit/okf.test.ts`, smoke test |
-| UI: screenshot preview, streaming trace, verification, undo, export/import | Verified manually (local mode, mock planner) | Smoke test |
+| UI: browser-style view (tab, back/forward/reload, address bar, click + typing forwarded to the remote page) with a 300px agent sidebar | Verified (2026-12-04) with a headless-browser script against `next start` on Wikipedia: open, address bar, back, forward, link click, agent run, undo | Manual script (not in the test suite) |
+| Text/DOM editing tools (`replace_text`, `set_text`, `set_html`, `insert_html`, `remove_elements`, `set_attributes`, `add_css`) with undo | Verified (local Chromium) | `tests/browser/runtime.test.ts` |
+| Browser-action tools (`click`, `type_text`, `press_key`, `scroll`, `navigate`, `go_back`, `go_forward`, `reload`, `wait`) and `run_script` | `click` + `insert_html` and `replace_text` verified live with Parley on Wikipedia (2026-12-04); others implemented, not individually tested | `scripts/debug-run.ts` |
 | **MIT Parley runtime model** | **Verified live** (2026-12-03): `https://parley.api.mit.edu/v1`, `gpt-5.4-mini`, OpenAI style, native tool calls. A real run on fixture A (unit prices + sort) ended `verified`. The Anthropic style returns 404 on Parley. | `scripts/parley-smoke.ts --probe`, `scripts/debug-run.ts` |
 | **Single-server mode** (`APP_MODE=server`: one always-on container with in-process Chromium; no Browserbase or Redis needed) | Verified locally (`next start` with server settings). The Docker image itself is not built yet (no Docker on the dev machine). | Curl smoke test; capacity and sweeper browser test |
 | **Azure Container Apps deploy** (free via Azure for Students) | **Verified live** (2026-12-03): auto-deploy from `main`; real Parley runs on a fixture and on bbc.com ended `verified` at the public URL | `.github/workflows/deploy-azure.yml`, [Deployment](#deployment) |
 | **Browserbase remote browser** (optional, paid) | **Implemented, not verified.** No credentials. | Code only (`lib/browser/browserbase.ts`) |
 | **Upstash Redis store** (needed only for multi-instance/Vercel) | **Implemented, not verified.** | Code only (`lib/store/redis.ts`) |
 | End-to-end eval with a real LLM | **Not run yet** (Parley now works). | See [Evaluation](#evaluation) |
-| **Any-public-site mode** (`APPROVED_DOMAINS=*`) | Implemented. URL and egress checks are unit-tested. The DNS-rebinding kill switch (`serverAddr` check) is **not tested**, because rebinding can't be simulated locally. | `tests/unit/security.test.ts` |
+| **Any public site** (the allowlist was removed on 2026-12-04; `APPROVED_DOMAINS` is ignored) | URL and egress checks are unit-tested. The DNS-rebinding kill switch (`serverAddr` check) is **not tested**, because rebinding can't be simulated locally. | `tests/unit/security.test.ts` |
 
 ## Handoff for the next agent
 
@@ -169,7 +171,9 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 >
 > **Before your session ends, you must update this section for the agent after you.** Follow the [handoff protocol](#handoff-protocol) at the end of this section.
 
-**Last updated:** 2026-12-03 by Claude Code (Opus 5.5), branch `agent-implementation`, which is merged into `main`.
+**Last updated:** 2026-12-04 by Claude Code (Opus 5.5), branch `agent-implementation` (committed locally, **not pushed**; not on `main` or the public URL yet).
+
+> **2026-12-04 change (owner request): guardrails removed.** The agent now does anything that is technically possible: edit any text (including prices), insert/remove HTML, any CSS, click/type/navigate, and run arbitrary JavaScript (`run_script`). Removed: domain allowlist, protected regions, price/label filters, CSS allowlist, contrast guard, and automatic "source unchanged" rollback. Budgets raised (25 rounds, 80 tool calls, 240 s by default). **Kept:** the block on private/loopback/metadata addresses (protects the server running the browser), sessions/ownership/rate limits, and the undo journal. The demo fixture picker was removed from the UI; the default page is Wikipedia (`DEFAULT_URL` overrides it). Fixtures remain for tests and evals. Parts of `CLAUDE.md` and older eval cases (e.g. refusing price edits) no longer describe intended behavior.
 
 ### Current state
 
@@ -179,8 +183,8 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | Runtime model | MIT Parley `gpt-5.6-luna` (switched from `gpt-5.4-mini` on 2026-12-03 for cost), OpenAI-style, native tool calls. **Verified live:** a real run on `dev/grocery-a.html` ended `verified`. |
 | Public URL | `https://webpage-agent.ashyriver-c4e172e2.northcentralus.azurecontainerapps.io`. See "Deploy status" below. |
 | Deploy pipeline | Push to `main` → `.github/workflows/deploy-azure.yml`: test, then build, then push to ACR, then roll the Container App, then the health check. Teammates need GitHub write access only. |
-| Allowed sites | `APPROVED_DOMAINS=*` (any public https site), chosen by the project owner. See `knowledge/security/threat-model.md`. |
-| Interactive live browser | **Not implemented.** This is the top priority; spec below. |
+| Allowed sites | Any public http(s) site. Only private-network addresses are blocked. |
+| Interactive live browser | Screenshot-based browser view: clicks and typing are forwarded, back/forward/reload and address bar work. Not a streaming live view (one screenshot per action). |
 | Real-model evals | **Not run.** The blind set (`fixtures/blind`, B01–B08) has never been run or tuned against. |
 
 **Deploy status (verified 2026-12-03, commit `50e511c`):**
@@ -423,15 +427,25 @@ All routes check ownership via the signed cookie (404 for missing or foreign ses
 | Tool | Notes |
 |---|---|
 | `inspect_page` | Title, sanitized URL, main content, landmarks, headings, distraction candidates (fixed/sticky, dialogs, ad/promo/sponsor/newsletter tokens), top repeated groups, counts. Iframes and shadow DOM are reported as unsupported. |
-| `find_elements` | Text, attribute-token and role search; visible elements only; evidence and `protectedReason` |
+| `find_elements` | Text, attribute-token and role search; visible elements only (form inputs included); evidence and an informational `landmark` note |
 | `inspect_element` | Allowlisted computed style, safe attributes, children, ancestors, contrast |
 | `find_repeated_groups` | Sibling signature clustering + field coverage (price, quantity, link, heading, code) |
 | `extract_records` | Field kinds: `title`, `price` (text-node level, ignores struck-through prices, flags ambiguity), `quantity`, `link`, `code`, `text`/`number` with a semantic hint (`Units: 6`, `<dt>Credits</dt><dd>12</dd>`). Missing values are null. |
 | `calculate_unit_prices` | Integer micro-unit prices. Mass→g, volume→ml, count. Multipacks. Rejects ranges, zero values, conflicting quantities, oz vs fl oz mismatches and mixed currencies. Sorts by unrounded value. |
 | `compare_unit_prices` | **Composite, preferred.** Extract → compute → labels (or comparison table) → optional best-value sort, in one verified call. There is no model round-trip between extraction and mutation, so pages that re-render have no window to invalidate refs. It also means fewer tool calls and less cost. |
-| `hide_elements` | All-or-nothing. Main content (and any element holding >50% of page text) is hard-protected. Nav, h1 and form areas need `userExplicitlyRequested`; overlays with forms are allowed. |
-| `set_styles` | Typed allowlist (font, spacing, colors, max-width…). No `url()`, `display`, `opacity` or positioning. Rolled back if contrast drops below 4.5:1 or fonts go below 10px. |
-| `add_labels` | `{calcId}` for computed labels, or bounded free text (no prices or discounts). Created with `textContent` and visibly marked as agent-added. |
+| `hide_elements` | `display:none` on any element. Reversible. |
+| `set_styles` | Any CSS property/value as inline style (`!important` by default). Reversible. |
+| `add_labels` | `{calcId}` for computed labels, or any free text. Created with `textContent`. |
+| `replace_text` | Find (literal; whitespace, quote and dash variants match) or regex → replace, across inline tags, page-wide or within a ref. Journaled per text node. |
+| `set_text` / `set_html` | Replace an element's children with text / parsed HTML (scripts inside don't run). Reversible. |
+| `insert_html` | Insert HTML before/after/prepend/append an anchor; returns refs of the new elements. Reversible. |
+| `remove_elements` | Remove from the DOM (reinserted on undo). |
+| `set_attributes` | Set or remove any attributes. Reversible. |
+| `add_css` | Page-wide `<style>` element. Reversible. |
+| `read_text` | Page or element `innerText`, paged by offset/limit. |
+| `run_script` | Arbitrary JavaScript in the page (20 s timeout, result JSON returned). **Not undoable.** |
+| `click`, `type_text`, `press_key`, `scroll`, `wait` | Real Playwright input on an element ref. Navigation clears the run's journal (old document is gone). **Not undoable.** |
+| `navigate`, `go_back`, `go_forward`, `reload` | Browser navigation (private-network URLs refused). |
 | `reorder_group` | Complete permutation of the same parent's items only; moves the original nodes (listeners kept) |
 | `filter_group` | Reversible hide of non-matching items; unknown values never match numeric filters |
 | `render_table` | Built from a dataset with `textContent` and validated http(s) links. Optional sort, filter and unit-price column. `hideOriginal` is optional. |
@@ -466,20 +480,18 @@ All routes check ownership via the signed cookie (404 for missing or foreign ses
 
 See [knowledge/security/threat-model.md](knowledge/security/threat-model.md) and the red-team guide in [evals/REPORT.md](evals/REPORT.md). In short:
 
-- **Scope.** The agent can only change the user's own rendered copy. It has no click, type, submit, navigate or JavaScript tools. Prices and facts are never edited; computed labels are additive and marked.
+- **Scope (changed 2026-12-04).** No content guardrails: the agent can edit any text including prices, run JavaScript, click, type, submit and navigate in the remote browser. Edits affect only that remote browser's copy; the website's server is not modified (though clicks/typing can submit forms like a real user would).
 - **URLs.**
-  - https only, no credentials in URLs, port 443 only.
-  - IP literals, internal TLDs and non-allowlisted domains are rejected.
-  - DNS must resolve to public addresses only.
-  - The final URL after redirects is re-checked.
+  - Any public http(s) site, any port. Bare hostnames get `https://`.
+  - Loopback, private, link-local and metadata IPs, and internal hostnames (`localhost`, `.internal`, `.local`…) are rejected.
+  - DNS must resolve to public addresses only; the final URL after redirects is re-checked.
 - **Browser egress.** Every request from the context is checked:
-  - Navigations must stay on the allowlist.
-  - Subresources must not resolve to private, loopback, link-local or metadata addresses, or use non-http(s) schemes.
-  - WebSockets are closed, popups are closed, downloads are denied, service workers are blocked, and dialogs are dismissed.
+  - Requests (navigations, subresources, WebSockets) must not reach private, loopback, link-local or metadata addresses or use non-web schemes.
+  - Popups are opened in the main tab instead; downloads are denied, service workers are blocked, and dialogs are dismissed.
   - *Limitation:* Chromium resolves DNS itself, so a rebinding race between our check and the browser's lookup is not fully closed. With Browserbase, routes are only active while a request is connected; Browserbase Navigation Policies are the provider-side control.
 - **Prompt injection.**
   - Page text is delimited as untrusted data, and the system prompt forbids following it.
-  - Permissions are enforced in code, not in the prompt: protected content, no price edits, label filters, an allowlist of tools.
+  - Tool results are labeled as page data in the prompt; there are no code-enforced content restrictions anymore, so a hostile page can try to steer the agent.
   - Only visible text is extracted (hidden-text injections are mostly not seen).
 - **Sessions.**
   - The signed HttpOnly SameSite=Strict cookie is the only ownership proof.

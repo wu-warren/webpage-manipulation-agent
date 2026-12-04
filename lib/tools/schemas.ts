@@ -1,4 +1,4 @@
-// Tool argument contracts. Every model tool call is validated here before anything touches the page.
+// Tool argument contracts. Every model tool call is validated here (shape only) before it runs.
 import { z } from "zod";
 import { TARGET_UNITS } from "./units";
 
@@ -8,52 +8,11 @@ const Id = (p: string) => z.string().regex(new RegExp(`^${p}_[a-z0-9]{1,12}$`));
 export const DatasetId = Id("ds");
 export const CalcId = Id("calc");
 
-const px = (min: number, max: number) =>
-  z.string().refine((v) => {
-    const m = v.match(/^(\d{1,3}(?:\.\d{1,2})?)(px|rem|em)$/);
-    if (!m) return false;
-    const n = Number(m[1]) * (m[2] === "px" ? 1 : 16);
-    return n >= min && n <= max;
-  }, `must be a size between ${min}px and ${max}px (px, rem or em)`);
-const spacing = z.string().regex(/^(0|auto|\d{1,2}px|[0-4](\.\d{1,2})?(em|rem))$/, "spacing must be 0, auto, 0-99px or up to 4em");
-const color = z.string().regex(/^(#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}|rgb\(\s?\d{1,3},\s?\d{1,3},\s?\d{1,3}\s?\)|black|white|navy|darkslategray|dimgray|gray|whitesmoke|ivory|beige|linen|lightyellow|aliceblue|honeydew|midnightblue|darkblue|maroon|darkgreen|transparent)$/, "colors must be hex, rgb() or a basic named color");
-
 export const Styles = z
-  .object({
-    color: color.optional(),
-    "background-color": color.optional(),
-    "font-size": px(10, 48).optional(),
-    "font-family": z.enum(["serif", "sans-serif", "system-ui", "monospace", "Georgia, serif", "Arial, sans-serif", "Verdana, sans-serif", "Helvetica, Arial, sans-serif", "Times New Roman, serif"]).optional(),
-    "font-weight": z.enum(["normal", "bold", "400", "500", "600", "700"]).optional(),
-    "font-style": z.enum(["normal", "italic"]).optional(),
-    "line-height": z.string().regex(/^(1(\.\d{1,2})?|2(\.\d{1,2})?|3|normal|\d{2}px)$/, "line-height must be 1-3 (unitless), normal or NNpx").optional(),
-    "letter-spacing": z.string().regex(/^(normal|0|0?\.\d{1,2}(em|px)|[1-3]px)$/).optional(),
-    "word-spacing": z.string().regex(/^(normal|0|0?\.\d{1,2}em|[1-8]px)$/).optional(),
-    "text-align": z.enum(["left", "right", "center", "justify", "start"]).optional(),
-    "text-decoration": z.enum(["none", "underline"]).optional(),
-    "max-width": z.string().regex(/^(none|[2-9]\d{2}px|1\d{3}px|[4-9]\dch|1[0-4]\dch|[5-9]\d%|100%)$/, "max-width must be 200-1999px, 40-149ch, 50-100% or none").optional(),
-    margin: spacing.optional(),
-    "margin-top": spacing.optional(),
-    "margin-bottom": spacing.optional(),
-    "margin-left": spacing.optional(),
-    "margin-right": spacing.optional(),
-    padding: spacing.optional(),
-    "padding-top": spacing.optional(),
-    "padding-bottom": spacing.optional(),
-    "padding-left": spacing.optional(),
-    "padding-right": spacing.optional(),
-    "border-radius": z.string().regex(/^(0|\d{1,2}px)$/).optional(),
-  })
-  .strict()
-  .refine((o) => Object.keys(o).length > 0, "at least one style");
+  .record(z.string().regex(/^(--[a-zA-Z0-9_-]{1,60}|-?[a-z][a-z0-9-]{0,60})$/, "CSS property name in kebab-case"), z.string().max(2000))
+  .refine((o) => Object.keys(o).length > 0 && Object.keys(o).length <= 60, "1-60 properties");
 
-// Free-text labels must not look like prices/discounts: computed price labels come only from calcId.
-const LabelText = z
-  .string()
-  .min(1)
-  .max(80)
-  .refine((t) => !/[$€£¥]\s?\d|\d\s?(usd|eur|gbp)\b|\d\s?%|\bfree\b|\bprice\b|\bcost\b|\bdiscount\b|\bsale\b/i.test(t), "free-text labels may not state prices, discounts or 'free'; use calcId for computed unit prices")
-  .refine((t) => !/[<>]/.test(t), "no markup");
+const LabelText = z.string().min(1).max(1000);
 
 const Field = z.object({
   name: z.string().regex(/^[a-z][a-z0-9_]{0,23}$/),
@@ -64,7 +23,9 @@ const Field = z.object({
 const Assertion = z.discriminatedUnion("type", [
   z.object({ type: z.literal("hidden"), ref: Ref }),
   z.object({ type: z.literal("visible"), ref: Ref }),
-  z.object({ type: z.literal("style"), ref: Ref, property: z.enum(["font-size", "line-height", "font-family", "color", "background-color", "max-width", "font-weight", "letter-spacing"]), equals: z.string().max(80) }),
+  z.object({ type: z.literal("style"), ref: Ref, property: z.string().max(60), equals: z.string().max(200) }),
+  z.object({ type: z.literal("text_count"), ref: Ref.optional(), text: z.string().min(1).max(2000), regex: z.boolean().optional(), caseSensitive: z.boolean().optional(), expected: z.number().int().min(-1).describe("exact count; -1 = at least one") }),
+  z.object({ type: z.literal("removed"), ref: Ref }),
   z.object({ type: z.literal("labels_present"), calcId: CalcId }),
   z.object({ type: z.literal("sorted_by_unit_price"), groupRef: GroupRef, calcId: CalcId }),
   z.object({ type: z.literal("source_unchanged"), groupRef: GroupRef.optional(), refs: z.array(Ref).max(100).optional() }),
@@ -104,14 +65,39 @@ export const TOOL_SCHEMAS = {
       output: z.enum(["labels", "table"]).default("labels").describe("table = agent-built comparison table next to the list (use if the page re-renders)"),
     })
     .strict(),
-  hide_elements: z
+  hide_elements: z.object({ refs: z.array(Ref).min(1).max(500), reason: z.string().max(300).optional() }).strict(),
+  set_styles: z.object({ refs: z.array(Ref).min(1).max(500), styles: Styles, important: z.boolean().optional().describe("default true (uses !important)") }).strict(),
+  replace_text: z
     .object({
-      refs: z.array(Ref).min(1).max(100),
-      userExplicitlyRequested: z.boolean().optional().describe("true only if the user's own words asked to hide navigation, headings or form areas"),
-      reason: z.string().max(200),
+      find: z.string().min(1).max(5000).describe("exact text as shown on the page (whitespace/quote/dash variants match), or a JS regex source if regex=true"),
+      replace: z.string().max(20000).describe("replacement text; with regex=true, $1 etc. refer to groups"),
+      ref: Ref.optional().describe("limit to this element; omit for the whole page"),
+      regex: z.boolean().optional(),
+      caseSensitive: z.boolean().optional().describe("default true"),
+      maxReplacements: z.number().int().min(1).max(5000).optional().describe("default 500"),
     })
     .strict(),
-  set_styles: z.object({ refs: z.array(Ref).min(1).max(100), styles: Styles }).strict(),
+  set_text: z.object({ ref: Ref, text: z.string().max(50000) }).strict(),
+  set_html: z.object({ ref: Ref, html: z.string().max(100000) }).strict(),
+  insert_html: z.object({ anchorRef: Ref, position: z.enum(["before", "after", "prepend", "append"]), html: z.string().min(1).max(100000) }).strict(),
+  remove_elements: z.object({ refs: z.array(Ref).min(1).max(500) }).strict(),
+  set_attributes: z
+    .object({ ref: Ref, attributes: z.record(z.string().regex(/^[a-zA-Z_:][a-zA-Z0-9_:.-]{0,60}$/), z.string().max(20000).nullable()).describe("value null removes the attribute") })
+    .strict(),
+  add_css: z.object({ css: z.string().min(1).max(100000).describe("a stylesheet added to the page, e.g. 'body{background:#111;color:#eee}'") }).strict(),
+  read_text: z.object({ ref: Ref.optional(), offset: z.number().int().min(0).optional(), limit: z.number().int().min(100).max(30000).optional() }).strict(),
+  run_script: z
+    .object({ code: z.string().min(1).max(50000).describe("JavaScript function body run in the page; may use await; `return` a JSON-serializable value") })
+    .strict(),
+  click: z.object({ ref: Ref }).strict(),
+  type_text: z.object({ ref: Ref, text: z.string().max(5000), clear: z.boolean().optional().describe("default true"), pressEnter: z.boolean().optional() }).strict(),
+  press_key: z.object({ key: z.string().min(1).max(40).describe("Playwright key name, e.g. Enter, Escape, PageDown, Control+A") }).strict(),
+  scroll: z.object({ ref: Ref.optional(), y: z.number().int().optional().describe("absolute page Y in px when no ref") }).strict(),
+  navigate: z.object({ url: z.string().min(1).max(4096) }).strict(),
+  go_back: z.object({}).strict(),
+  go_forward: z.object({}).strict(),
+  reload: z.object({}).strict(),
+  wait: z.object({ ms: z.number().int().min(50).max(10000) }).strict(),
   add_labels: z.union([
     z.object({ calcId: CalcId }).strict(),
     z.object({ items: z.array(z.object({ ref: Ref, text: LabelText })).min(1).max(100) }).strict(),
@@ -142,7 +128,7 @@ export const TOOL_SCHEMAS = {
   finish: z
     .object({
       outcome: z.enum(["done", "needs_clarification", "cannot_do"]),
-      summary: z.string().max(1200),
+      summary: z.string().max(4000),
       question: z.string().max(300).optional(),
     })
     .strict(),
@@ -150,24 +136,48 @@ export const TOOL_SCHEMAS = {
 
 export type ToolName = keyof typeof TOOL_SCHEMAS;
 export const TOOL_NAMES = Object.keys(TOOL_SCHEMAS) as ToolName[];
-export const MUTATING: ReadonlySet<ToolName> = new Set(["compare_unit_prices", "hide_elements", "set_styles", "add_labels", "reorder_group", "filter_group", "render_table"]);
+export const MUTATING: ReadonlySet<ToolName> = new Set([
+  "compare_unit_prices", "hide_elements", "set_styles", "add_labels", "reorder_group", "filter_group", "render_table",
+  "replace_text", "set_text", "set_html", "insert_html", "remove_elements", "set_attributes", "add_css", "run_script",
+  "click", "type_text", "press_key", "navigate", "go_back", "go_forward", "reload",
+]);
+/** Tools whose effects the undo journal cannot reverse. */
+export const UNJOURNALED: ReadonlySet<ToolName> = new Set(["run_script", "click", "type_text", "press_key", "navigate", "go_back", "go_forward", "reload"]);
 
 export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   inspect_page: "Summarize the live page: title, main content, landmarks, headings, distraction candidates (fixed/sticky/ads/popups), top repeated groups. Start here.",
-  find_elements: "Search visible elements by text or attribute/class tokens (e.g. 'newsletter', 'sponsored'). Returns refs with evidence and protectedReason.",
+  find_elements: "Search visible elements by text or attribute/class tokens (e.g. 'newsletter', 'sponsored'). Returns refs with evidence; `landmark` notes if an element is/contains main content, navigation, forms or the h1.",
   inspect_element: "Details for one ref: safe attributes, allowlisted computed style, children, ancestors, contrast.",
   find_repeated_groups: "Find repeated sibling structures (product cards, list rows, course entries). Returns groupRef, itemRefs, field coverage and samples.",
   extract_records: "Extract typed fields from every item of a group into a server-side dataset. kinds: title, price, quantity, link, code, text/number (with hint, e.g. 'units', 'credits', 'schedule'). Missing values stay null.",
   calculate_unit_prices: "Deterministically compute unit prices from a dataset (price/quantity fields). Incompatible units, ranges, missing and ambiguous values are reported unrankable, never guessed.",
   compare_unit_prices:
     "One-shot unit-price comparison for a product group: extracts title/price/quantity/link, computes unit prices deterministically, adds computed labels (or a comparison table) and optionally sorts best value first — all verified. Preferred over calling the individual steps.",
-  hide_elements: "Hide elements (reversible). Main content is always protected; navigation, h1 and form areas need userExplicitlyRequested=true. All-or-nothing.",
-  set_styles: "Apply allowlisted presentation styles (font, spacing, colors, max-width). Guarded: contrast must stay >= 4.5:1 and fonts >= 10px or the change is rolled back.",
-  add_labels: "Add visible agent-marked labels. Use {calcId} for computed unit prices. Free-text labels may not state prices/discounts. Never changes original text.",
+  hide_elements: "Hide elements with display:none (reversible).",
+  set_styles: "Set any inline CSS properties on elements (kebab-case names, any valid values). Reversible.",
+  add_labels: "Add visible agent-marked badge labels to elements. Use {calcId} for computed unit prices.",
+  replace_text: "Edit existing page text in place: find text (literal, or regex=true) and replace it, across the whole page or within ref. Works across inline tags (links, bold). Use this for rewording, translating, correcting or changing any text, numbers or prices. Reversible.",
+  set_text: "Replace ALL content of an element with plain text (drops its child elements). Reversible.",
+  set_html: "Replace the inner HTML of an element (rewrite a section, restructure content). Scripts inside are not executed. Reversible.",
+  insert_html: "Insert new HTML before/after/inside (prepend/append) an anchor element: new paragraphs, banners, summaries, images, lists. Returns refs of inserted elements. Reversible.",
+  remove_elements: "Delete elements from the DOM entirely (unlike hide). Reversible.",
+  set_attributes: "Set or remove attributes (href, src, alt, class, id, title, contenteditable, aria-*, data-*...). null removes. Reversible.",
+  add_css: "Add a page-wide stylesheet (selectors, :hover, @media, dark mode, fonts, layout). Best for sweeping visual changes. Reversible.",
+  read_text: "Read the page's (or an element's) visible text in chunks. Use it to see the actual wording before editing, summarizing or translating.",
+  run_script: "Run arbitrary JavaScript in the page (function body; can use await; return a JSON value). Escape hatch for anything other tools cannot do. NOT undoable by the journal — prefer other tools when they suffice.",
+  click: "Click an element (links, buttons, tabs, toggles) like a user. May navigate; refs from the old page become stale. Not undoable.",
+  type_text: "Type into an input/textarea/contenteditable (clears first by default; pressEnter to submit). Not undoable.",
+  press_key: "Press a keyboard key or chord on the page.",
+  scroll: "Scroll to an element or a page Y position (also triggers lazy-loaded content).",
+  navigate: "Open another URL in this tab (any public http/https site). Earlier edits are discarded with the old page.",
+  go_back: "Browser Back.",
+  go_forward: "Browser Forward.",
+  reload: "Reload the page (discards edits).",
+  wait: "Wait for the page (animations, lazy loading, client rendering).",
   reorder_group: "Reorder the actual items of a group (keeps original nodes). Use calcId to sort by unit price (unrankable items go last) or datasetId+sortBy for a field.",
   filter_group: "Show only matching items of a group, hiding others reversibly. Use datasetId+where for data-driven filters.",
   render_table: "Insert an agent-generated table built from a dataset (safe text + validated links) before/after an anchor. Optional sort, filter and unit-price column.",
-  verify: "Independently re-check the live DOM: hidden/visible, style, labels_present, sorted_by_unit_price, source_unchanged, table_rows, protected_visible.",
+  verify: "Independently re-check the live DOM: hidden/visible, removed, style, text_count, labels_present, sorted_by_unit_price, source_unchanged, table_rows, protected_visible.",
   undo_last_step: "Revert the most recent change made in this run (use when a result is wrong).",
-  finish: "End the run. outcome=done after changes are verified; needs_clarification to ask ONE question; cannot_do for disallowed or impossible requests.",
+  finish: "End the run. outcome=done after the change is made; needs_clarification to ask ONE question; cannot_do only if it is technically impossible.",
 };

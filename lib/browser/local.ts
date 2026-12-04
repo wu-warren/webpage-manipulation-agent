@@ -43,7 +43,7 @@ export class LocalAdapter implements BrowserAdapter {
   private maxSessions: number;
   private idleTtlMs: number;
 
-  constructor(private approvedDomains: string[], opts: { maxSessions?: number; idleTtlMs?: number } = {}) {
+  constructor(opts: { maxSessions?: number; idleTtlMs?: number } = {}) {
     this.maxSessions = opts.maxSessions ?? 20;
     this.idleTtlMs = opts.idleTtlMs ?? 15 * 60_000;
     if (!state.sweeper) {
@@ -75,7 +75,7 @@ export class LocalAdapter implements BrowserAdapter {
       bypassCSP: false,
     });
     const stats: GuardStats = { blocked: [] };
-    await installGuard(context, { approvedDomains: this.approvedDomains, allowFixtures: true }, stats);
+    await installGuard(context, { allowFixtures: true }, stats);
     const page = await context.newPage();
     page.on("dialog", (d) => d.dismiss().catch(() => {}));
     try {

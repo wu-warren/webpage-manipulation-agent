@@ -1,5 +1,12 @@
 # Change history
 
+## 2026-12-04
+* **Decision (owner request)**: removed all content guardrails; the only limit is technical ability. Removed the domain allowlist, protected regions, price/label filters, CSS allowlist, contrast guard and automatic source-unchanged rollback. Kept the private-network/metadata block, session ownership, rate limits and the undo journal. Budgets raised to 25 rounds / 80 tool calls / 240 s.
+* **Create**: new tools `replace_text` (cross-node, whitespace/quote/dash tolerant, regex), `set_text`, `set_html`, `insert_html`, `remove_elements`, `set_attributes`, `add_css`, `read_text`, `run_script`, `click`, `type_text`, `press_key`, `scroll`, `navigate`, `go_back`, `go_forward`, `reload`, `wait`. All DOM edits are journaled and undoable; scripts, input and navigation are not.
+* **Create**: browser-style UI (tab, back/forward/reload, address bar, click and typing forwarded to the remote page) with a 300px chat sidebar; default page is Wikipedia; fixture picker removed. New routes `/api/session/[id]/navigate` and `/input`.
+* **Fix**: forwarded clicks missed on Wikipedia because `scroll-behavior:smooth` moved the page under the click; scrolling is now `behavior:"instant"`.
+* **Verify**: live Parley gpt-5.6-luna on en.wikipedia.org/wiki/Alan_Turing: text replacement `verified` (5 tools, 15 s), click to Bletchley Park + inserted banner `verified` (6 tools, 17 s), page-wide dark mode `verified` (5 tools, 32 s; the model's first two add_css calls had malformed JSON and it recovered). Unit 52/52 and browser 29/29 tests pass; lint, typecheck and build pass.
+
 ## 2026-12-03
 * **Decision**: default runtime model switched to gpt-5.6-luna, the cheapest GPT-5.6 tier (~$0.20/$1.20 per 1M tokens per third-party pricing pages). Verified on 3 demo fixtures locally, then deployed via `az containerapp update --set-env-vars`.
 * **Verify**: Parley lists 48 models via GET /models. Full agent runs `verified` with claude-sonnet-5-5 and gpt-5.5 (in addition to gpt-5.4-mini); gemini-3.5-flash passed the smoke test.

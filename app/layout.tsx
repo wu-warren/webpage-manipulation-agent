@@ -3,7 +3,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "Webpage Manipulation Agent",
-  description: "Reshape any approved public webpage with plain-English instructions — verified, reversible, private to you.",
+  description: "Change any webpage with plain-English instructions.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

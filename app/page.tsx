@@ -1,23 +1,21 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-type Fixture = { id: string; label: string; url: string };
-type Cfg = { mode: string; disabled: boolean; approvedDomains: string[]; fixtures: Fixture[]; model: "parley" | "mock" | "unconfigured"; modelName: string | null; browser: string; sessionTtlSec: number };
+type Cfg = { mode: string; disabled: boolean; defaultUrl: string; model: "parley" | "mock" | "unconfigured"; modelName: string | null; browser: string; sessionTtlSec: number };
 type Session = { id: string; url: string; title: string; fixture: boolean; adapter: string; expiresAt: string; canUndo: boolean; importedRecipe: string | null; savedRecipe: string | null; transactions: { id: string; instruction: string; status: string; undone: boolean }[] };
 type Ev = { type: string; at: number; [k: string]: any };
+type Turn = { id: string; instruction: string; events: Ev[]; error?: string; note?: string };
 
-const EXAMPLES = [
-  "Add unit prices per oz and sort by best value",
-  "Remove the ads, popups and sponsored content",
-  "Make the article text bigger and easier to read",
-  "Turn the course list into a table with code, title, units and schedule",
-  "Show only vegetarian recipes",
-];
+const CHIPS = ["Make the text bigger and easier to read", "Dark mode", "Remove the sidebar", "Add a 3-line summary at the top"];
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { ...init, headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) } });
   const j = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(j?.error?.message ?? `HTTP ${res.status}`);
+  if (!res.ok) {
+    const e = new Error(j?.error?.message ?? `HTTP ${res.status}`) as Error & { status?: number };
+    e.status = res.status;
+    throw e;
+  }
   return j as T;
 }
 
@@ -25,72 +23,168 @@ function rid() {
   return Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+function hostOf(u: string) {
+  try {
+    return new URL(u).hostname.replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+
+const SPECIAL_KEYS = new Set(["Enter", "Backspace", "Tab", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Delete", "Home", "End", "PageUp", "PageDown"]);
+
 export default function Home() {
   const [cfg, setCfg] = useState<Cfg | null>(null);
-  const [url, setUrl] = useState("");
+  const [address, setAddress] = useState("");
   const [session, setSession] = useState<Session | null>(null);
   const [shot, setShot] = useState<string | null>(null);
-  const [instruction, setInstruction] = useState(EXAMPLES[0]!);
-  const [events, setEvents] = useState<Ev[]>([]);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState<string | null>(null);
+  const [running, setRunning] = useState(false);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const [instruction, setInstruction] = useState("");
+  const [turns, setTurns] = useState<Turn[]>([]);
+  const [menu, setMenu] = useState(false);
   const [useSaved, setUseSaved] = useState(false);
-  const [now, setNow] = useState(Date.now());
   const shotUrl = useRef<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-
-  useEffect(() => {
-    api<Cfg>("/api/config").then((c) => {
-      setCfg(c);
-      setUrl(c.fixtures[0]?.url ?? "");
-    }).catch((e) => setError(String(e.message)));
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, []);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const chatRef = useRef<HTMLDivElement | null>(null);
+  const sessionRef = useRef<Session | null>(null);
+  const typeBuf = useRef<{ text: string; timer: ReturnType<typeof setTimeout> | null }>({ text: "", timer: null });
+  sessionRef.current = session;
 
   const refreshShot = useCallback(async (id: string) => {
     const res = await fetch(`/api/session/${id}/screenshot`, { cache: "no-store" });
     if (!res.ok) {
-      const j = await res.json().catch(() => ({}));
       if (res.status === 410 || res.status === 404) setSession(null);
-      throw new Error(j?.error?.message ?? "Screenshot failed");
+      throw new Error("Could not capture the page");
     }
-    const blob = await res.blob();
-    const u = URL.createObjectURL(blob);
+    const u = URL.createObjectURL(await res.blob());
     if (shotUrl.current) URL.revokeObjectURL(shotUrl.current);
     shotUrl.current = u;
     setShot(u);
   }, []);
 
-  const refreshSession = useCallback(async (id: string) => {
-    const j = await api<{ session: Session }>(`/api/session/${id}`);
-    setSession(j.session);
-  }, []);
+  const openUrl = useCallback(
+    async (url: string) => {
+      setPageError(null);
+      setLoading("open");
+      try {
+        const j = await api<{ session: Session }>("/api/session", { method: "POST", body: JSON.stringify({ url }) });
+        setSession(j.session);
+        setAddress(j.session.url);
+        await refreshShot(j.session.id);
+        viewportRef.current?.scrollTo(0, 0);
+      } catch (e) {
+        setPageError((e as Error).message);
+      } finally {
+        setLoading(null);
+      }
+    },
+    [refreshShot],
+  );
 
-  async function open() {
-    setError(null);
-    setBusy("Opening page in an isolated browser…");
-    setEvents([]);
+  useEffect(() => {
+    api<Cfg>("/api/config")
+      .then((c) => {
+        setCfg(c);
+        setAddress(c.defaultUrl);
+        void openUrl(c.defaultUrl);
+      })
+      .catch((e) => setPageError(String(e.message)));
+  }, [openUrl]);
+
+  useEffect(() => {
+    chatRef.current?.scrollTo(0, chatRef.current.scrollHeight);
+  }, [turns]);
+
+  /** Run a session action; if the browser session expired, reopen the current page. */
+  async function sessionAction(fn: (s: Session) => Promise<void>) {
+    const s = sessionRef.current;
+    if (!s) return openUrl(address || cfg?.defaultUrl || "");
     try {
-      const j = await api<{ session: Session }>("/api/session", { method: "POST", body: JSON.stringify({ url }) });
-      setSession(j.session);
-      await refreshShot(j.session.id);
+      await fn(s);
     } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(null);
+      const st = (e as { status?: number }).status;
+      if (st === 404 || st === 410) {
+        setSession(null);
+        return openUrl(s.url);
+      }
+      setPageError((e as Error).message);
+    }
+  }
+
+  async function navigate(body: { action: "goto"; url: string } | { action: "back" | "forward" | "reload" }) {
+    setPageError(null);
+    if (!sessionRef.current && body.action === "goto") return openUrl(body.url);
+    setLoading(body.action);
+    await sessionAction(async (s) => {
+      const j = await api<{ session: Session }>(`/api/session/${s.id}/navigate`, { method: "POST", body: JSON.stringify(body) });
+      setSession(j.session);
+      setAddress(j.session.url);
+      await refreshShot(s.id);
+      viewportRef.current?.scrollTo(0, 0);
+    });
+    setLoading(null);
+  }
+
+  async function sendInput(body: Record<string, unknown>) {
+    if (running) return;
+    setLoading("input");
+    await sessionAction(async (s) => {
+      const j = await api<{ session: Session; navigated: boolean }>(`/api/session/${s.id}/input`, { method: "POST", body: JSON.stringify(body) });
+      setSession(j.session);
+      setAddress(j.session.url);
+      await refreshShot(s.id);
+      if (j.navigated) viewportRef.current?.scrollTo(0, 0);
+    });
+    setLoading(null);
+  }
+
+  function onPageClick(e: React.MouseEvent<HTMLImageElement>) {
+    const img = e.currentTarget;
+    const r = img.getBoundingClientRect();
+    const scale = img.naturalWidth / r.width;
+    void sendInput({ type: "click", x: (e.clientX - r.left) * scale, y: (e.clientY - r.top) * scale });
+    viewportRef.current?.focus();
+  }
+
+  function onPageKey(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (!session || running || e.metaKey || e.ctrlKey || e.altKey) return;
+    const buf = typeBuf.current;
+    const flush = () => {
+      if (buf.timer) clearTimeout(buf.timer);
+      buf.timer = null;
+      const text = buf.text;
+      buf.text = "";
+      return text ? sendInput({ type: "text", text }) : Promise.resolve();
+    };
+    if (e.key.length === 1) {
+      e.preventDefault();
+      buf.text += e.key;
+      if (buf.timer) clearTimeout(buf.timer);
+      buf.timer = setTimeout(() => void flush(), 450);
+    } else if (SPECIAL_KEYS.has(e.key) && !["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown"].includes(e.key)) {
+      e.preventDefault();
+      void flush().then(() => sendInput({ type: "key", key: e.key }));
     }
   }
 
   async function run() {
-    if (!session) return;
-    setError(null);
-    setBusy("Agent working…");
-    setEvents([]);
+    const text = instruction.trim();
+    if (!text || running) return;
+    if (!sessionRef.current) await openUrl(address || cfg?.defaultUrl || "");
+    const s = sessionRef.current;
+    if (!s) return;
+    const turnId = rid();
+    setTurns((t) => [...t, { id: turnId, instruction: text, events: [] }]);
+    setInstruction("");
+    setRunning(true);
     const ac = new AbortController();
     abortRef.current = ac;
+    const patch = (fn: (t: Turn) => Turn) => setTurns((all) => all.map((t) => (t.id === turnId ? fn(t) : t)));
     try {
-      const res = await fetch(`/api/session/${session.id}/run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ instruction, requestId: rid(), useSavedRecipe: useSaved }), signal: ac.signal });
+      const res = await fetch(`/api/session/${s.id}/run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ instruction: text, requestId: rid(), useSavedRecipe: useSaved }), signal: ac.signal });
       if (!res.ok || !res.body) {
         const j = await res.json().catch(() => ({}));
         throw new Error(j?.error?.message ?? `HTTP ${res.status}`);
@@ -109,187 +203,230 @@ export default function Home() {
           if (!line.trim()) continue;
           try {
             const ev = JSON.parse(line) as Ev;
-            setEvents((p) => [...p, ev]);
+            patch((t) => ({ ...t, events: [...t.events, ev] }));
           } catch {
-            /* ignore partial */
+            /* partial line */
           }
         }
       }
     } catch (e) {
-      if ((e as Error).name !== "AbortError") setError((e as Error).message);
+      if ((e as Error).name !== "AbortError") patch((t) => ({ ...t, error: (e as Error).message }));
+      else patch((t) => ({ ...t, error: "Stopped." }));
     } finally {
       abortRef.current = null;
-      setBusy(null);
-      await refreshSession(session.id).catch(() => {});
-      await refreshShot(session.id).catch((e) => setError(e.message));
+      setRunning(false);
+      try {
+        const j = await api<{ session: Session }>(`/api/session/${s.id}`);
+        setSession(j.session);
+        setAddress(j.session.url);
+      } catch {
+        /* expired */
+      }
+      await refreshShot(s.id).catch(() => {});
     }
   }
 
   async function undo() {
-    if (!session) return;
-    setBusy("Undoing…");
-    setError(null);
-    try {
-      const j = await api<{ ok: boolean; conflicts: string[]; instruction: string; session: Session }>(`/api/session/${session.id}/undo`, { method: "POST" });
+    setLoading("undo");
+    await sessionAction(async (s) => {
+      const j = await api<{ ok: boolean; conflicts: string[]; instruction: string; session: Session }>(`/api/session/${s.id}/undo`, { method: "POST" });
       setSession(j.session);
-      setEvents((p) => [...p, { type: "undo", at: Date.now(), ok: j.ok, message: `Undid "${j.instruction}"${j.conflicts.length ? ` — conflicts: ${j.conflicts.join("; ")}` : ""}` }]);
-      await refreshShot(session.id);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function close() {
-    if (!session) return;
-    await fetch(`/api/session/${session.id}`, { method: "DELETE" }).catch(() => {});
-    setSession(null);
-    setShot(null);
-    setEvents([]);
+      setTurns((t) => [...t, { id: rid(), instruction: "", events: [], note: `Undid "${j.instruction}"${j.conflicts.length ? ` (conflicts: ${j.conflicts.join("; ")})` : ""}` }]);
+      await refreshShot(s.id);
+    });
+    setLoading(null);
   }
 
   async function importRecipe(file: File) {
-    if (!session) return;
-    setError(null);
-    try {
+    setMenu(false);
+    await sessionAction(async (s) => {
       if (file.size > 32_000) throw new Error("Recipe file too large (32 KB max)");
-      const markdown = await file.text();
-      const j = await api<{ title: string; session: Session }>(`/api/session/${session.id}/recipe`, { method: "POST", body: JSON.stringify({ markdown }) });
+      const j = await api<{ title: string; session: Session }>(`/api/session/${s.id}/recipe`, { method: "POST", body: JSON.stringify({ markdown: await file.text() }) });
       setSession(j.session);
-    } catch (e) {
-      setError((e as Error).message);
-    }
+      setTurns((t) => [...t, { id: rid(), instruction: "", events: [], note: `Imported recipe: ${j.title}` }]);
+    });
   }
 
-  const final = [...events].reverse().find((e) => e.type === "final");
-  const remaining = session ? Math.max(0, Math.round((Date.parse(session.expiresAt) - now) / 1000)) : 0;
+  const host = hostOf(session?.url ?? address);
+  const busy = !!loading;
 
   return (
-    <>
-      <header className="top">
-        <h1>Webpage Manipulation Agent</h1>
-        {cfg && (
-          <>
-            <span className={`badge ${cfg.model === "mock" ? "mock" : cfg.model === "unconfigured" ? "bad" : ""}`}>
-              model: {cfg.model === "mock" ? "MOCK planner (not an LLM)" : cfg.model === "parley" ? `MIT Parley · ${cfg.modelName}` : "not configured"}
-            </span>
-            <span className="badge">browser: {cfg.browser === "local" ? "local Chromium (dev)" : cfg.browser === "server" ? "isolated Chromium (server)" : "Browserbase"}</span>
-            <span className="badge">changes affect only your private copy</span>
-          </>
-        )}
-      </header>
-      <main className="grid">
-        <section className="panel">
-          <div className="section">
-            <div className="row">
-              <input type="text" value={url} onChange={(e) => setUrl(e.target.value)} placeholder={cfg?.approvedDomains.includes("*") ? "https://… any public site, or pick a fixture" : "https://… (approved domains) or a fixture"} aria-label="Page URL" />
-              <button onClick={open} disabled={!!busy || !url}>Open</button>
-            </div>
-            <div className="row" style={{ marginTop: 6 }}>
-              <select aria-label="Demo fixtures" value={cfg?.fixtures.find((f) => f.url === url)?.url ?? ""} onChange={(e) => e.target.value && setUrl(e.target.value)}>
-                <option value="">Demo fixtures (synthetic test pages)…</option>
-                {cfg?.fixtures.map((f) => <option key={f.id} value={f.url}>{f.label}</option>)}
-              </select>
-              <span className="muted" style={{ fontSize: 12 }}>Approved sites: {cfg?.approvedDomains.includes("*") ? "any public https site" : cfg?.approvedDomains.join(", ") || "none"}</span>
-            </div>
+    <div className="app">
+      <section className="browser">
+        <div className="tabs">
+          <div className="tab" title={session?.title}>
+            <span className="fav">{(session?.title?.[0] ?? host[0] ?? "•").toUpperCase()}</span>
+            <span className="tab-title">{session?.title || host || "New tab"}</span>
           </div>
-          <div className="preview">
-            {session && (
-              <div className="row muted" style={{ fontSize: 12, marginBottom: 6 }}>
-                <span>{session.fixture ? "FIXTURE · " : ""}{session.title}</span>
-                <span>· original: {session.url}</span>
-                <span>· expires in {Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, "0")}</span>
-                <button className="secondary" style={{ padding: "2px 8px" }} onClick={() => refreshShot(session.id).catch((e) => setError(e.message))}>Refresh</button>
-              </div>
-            )}
-            {shot ? (
-              // eslint-disable-next-line @next/next/no-img-element -- blob: URL of a private screenshot
-              <img src={shot} alt="Screenshot of the page in the isolated browser" />
-            ) : <div className="empty">Open a page to see a real screenshot of it from the isolated browser.</div>}
-          </div>
-        </section>
-        <section className="panel">
-          <div className="section">
-            <h2>Instruction</h2>
-            <textarea value={instruction} onChange={(e) => setInstruction(e.target.value)} maxLength={4000} aria-label="Instruction" />
-            <div className="chips">
-              {EXAMPLES.map((x) => <button key={x} className="chip" onClick={() => setInstruction(x)}>{x}</button>)}
-            </div>
-            <div className="row" style={{ marginTop: 8 }}>
-              <button onClick={run} disabled={!session || !!busy || cfg?.model === "unconfigured"}>Run</button>
-              {busy && abortRef.current && <button className="secondary" onClick={() => abortRef.current?.abort()}>Cancel</button>}
-              <button className="secondary" onClick={undo} disabled={!session || !!busy || !session.canUndo}>Undo last</button>
-              <button className="secondary" onClick={close} disabled={!session || !!busy}>Close</button>
-            </div>
-            {cfg?.model === "unconfigured" && <div className="err">Runtime model not configured (set PARLEY_* in .env).</div>}
-            {busy && <div className="muted" style={{ marginTop: 6 }}>{busy}</div>}
-            {error && <div className="err">{error}</div>}
-          </div>
-          <div className="section">
-            <h2>Knowledge (OKF)</h2>
-            <div className="row">
-              <a href={session ? `/api/session/${session.id}/export` : undefined}><button className="secondary" disabled={!session}>Export OKF bundle</button></a>
-              <label className="chip" style={{ cursor: session ? "pointer" : "not-allowed" }}>
-                Import recipe (.md)
-                <input type="file" accept=".md,text/markdown" hidden disabled={!session} onChange={(e) => e.target.files?.[0] && importRecipe(e.target.files[0])} />
-              </label>
-              <label className="row" style={{ gap: 6, flexWrap: "nowrap", alignItems: "flex-start" }}>
-                <input type="checkbox" checked={useSaved} onChange={(e) => setUseSaved(e.target.checked)} disabled={!session?.savedRecipe} />
-                <span className={session?.savedRecipe ? "" : "muted"}>Reuse my last verified recipe{session?.savedRecipe ? `: ${session.savedRecipe}` : ""}</span>
-              </label>
-            </div>
-            {session?.importedRecipe && <div className="muted" style={{ marginTop: 4 }}>Imported recipe: {session.importedRecipe}</div>}
-          </div>
-          <div className="trace" aria-live="polite">
-            <h2>Trace</h2>
-            {events.length === 0 && <div className="muted">Tool calls, results and verification appear here.</div>}
-            {events.map((e, i) => <EventRow key={i} e={e} />)}
-          </div>
-          {final && (
-            <div className="status">
-              <span className={`pill ${final.status}`}>{String(final.status).replace("_", " ")}</span>
-              {final.isMock && <span className="badge mock">MOCK</span>}
-              <div style={{ marginTop: 6 }}>{final.message}</div>
-              {final.question && <div className="warn" style={{ marginTop: 4 }}>Question: {final.question}</div>}
-              <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                {final.steps} change(s) · {final.toolCalls} tool calls · {final.rounds} model rounds · {(final.durationMs / 1000).toFixed(1)} s · {final.model}
-                {final.usage?.inputTokens ? ` · ${final.usage.inputTokens}+${final.usage.outputTokens} tokens` : ""}{final.rolledBack ? " · rolled back" : ""}
-              </div>
+        </div>
+        <div className="toolbar">
+          <button className="nav" title="Back" aria-label="Back" disabled={!session || busy || running} onClick={() => navigate({ action: "back" })}>
+            ←
+          </button>
+          <button className="nav" title="Forward" aria-label="Forward" disabled={!session || busy || running} onClick={() => navigate({ action: "forward" })}>
+            →
+          </button>
+          <button className="nav" title="Reload (discards edits)" aria-label="Reload" disabled={!session || busy || running} onClick={() => navigate({ action: "reload" })}>
+            ↻
+          </button>
+          <form
+            className="omni"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (address.trim()) void navigate({ action: "goto", url: address.trim() });
+            }}
+          >
+            <span className="lock">{(session?.url ?? address).startsWith("http://") ? "⚠︎" : "🔒"}</span>
+            <input value={address} onChange={(e) => setAddress(e.target.value)} onFocus={(e) => e.target.select()} aria-label="Address bar" spellCheck={false} disabled={running} />
+          </form>
+        </div>
+        <div className="viewport" ref={viewportRef} tabIndex={0} onKeyDown={onPageKey}>
+          {(busy || running) && <div className="loading" />}
+          {pageError && (
+            <div className="page-error">
+              {pageError}
+              <button className="link" onClick={() => setPageError(null)}>dismiss</button>
             </div>
           )}
-        </section>
-      </main>
+          {shot ? (
+            // eslint-disable-next-line @next/next/no-img-element -- blob: URL of the remote browser screenshot
+            <img src={shot} alt={session?.title ?? "Page"} onClick={onPageClick} className={busy || running ? "dim" : ""} draggable={false} />
+          ) : (
+            <div className="empty">{loading === "open" ? "Loading…" : "Enter a URL above."}</div>
+          )}
+        </div>
+      </section>
+
+      <aside className="side">
+        <div className="side-head">
+          <b>Page agent</b>
+          <span className="model">{cfg?.model === "mock" ? "MOCK planner" : cfg?.model === "parley" ? `Parley · ${cfg.modelName}` : cfg ? "model not configured" : ""}</span>
+        </div>
+        <div className="chat" ref={chatRef} aria-live="polite">
+          {turns.length === 0 && <div className="hint">Ask for any change to this page: edit text, restyle, add or remove content, click through, or ask a question about it.</div>}
+          {turns.map((t) => (
+            <TurnView key={t.id} t={t} live={running && t === turns[turns.length - 1]} />
+          ))}
+        </div>
+        <div className="composer">
+          <div className="chips">
+            {CHIPS.map((c) => (
+              <button key={c} className="chip" onClick={() => setInstruction(c)}>
+                {c}
+              </button>
+            ))}
+          </div>
+          <textarea
+            value={instruction}
+            placeholder="Ask to change this page…"
+            onChange={(e) => setInstruction(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void run();
+              }
+            }}
+            aria-label="Instruction"
+          />
+          <div className="row">
+            {running ? (
+              <button className="btn" onClick={() => abortRef.current?.abort()}>Stop</button>
+            ) : (
+              <button className="btn" onClick={run} disabled={!instruction.trim() || cfg?.model === "unconfigured" || busy}>Run</button>
+            )}
+            <button className="btn sec" onClick={undo} disabled={!session?.canUndo || busy || running}>Undo</button>
+            <div className="menu-wrap">
+              <button className="menu-btn" onClick={() => setMenu((m) => !m)} aria-label="More">⋯</button>
+              {menu && (
+                <div className="menu" onMouseLeave={() => setMenu(false)}>
+                  <a href={session ? `/api/session/${session.id}/export` : undefined} onClick={() => setMenu(false)} aria-disabled={!session}>
+                    Export OKF bundle
+                  </a>
+                  <label>
+                    Import recipe (.md)
+                    <input type="file" accept=".md,text/markdown" hidden disabled={!session} onChange={(e) => e.target.files?.[0] && importRecipe(e.target.files[0])} />
+                  </label>
+                  <label className="check">
+                    <input type="checkbox" checked={useSaved} onChange={(e) => setUseSaved(e.target.checked)} disabled={!session?.savedRecipe} />
+                    <span>Reuse last recipe{session?.savedRecipe ? `: ${session.savedRecipe}` : " (none yet)"}</span>
+                  </label>
+                </div>
+              )}
+            </div>
+          </div>
+          {cfg?.model === "unconfigured" && <div className="err">Runtime model not configured (set PARLEY_* in .env).</div>}
+        </div>
+      </aside>
+    </div>
+  );
+}
+
+function TurnView({ t, live }: { t: Turn; live: boolean }) {
+  if (t.note) return <div className="note">↶ {t.note}</div>;
+  const final = [...t.events].reverse().find((e) => e.type === "final");
+  const tools = t.events.filter((e) => e.type === "tool_result");
+  const errEv = t.events.find((e) => e.type === "error");
+  const thinking = [...t.events].reverse().find((e) => e.type === "model" && e.text);
+  return (
+    <>
+      <div className="msg-user">{t.instruction}</div>
+      <div className="msg-agent">
+        {final ? (
+          <>
+            <span className={`pill ${final.status}`}>{String(final.status).replace("_", " ")}</span>
+            {final.isMock && <span className="pill mock">mock</span>}
+            <div className="msg-text">{final.message}</div>
+            {final.question && <div className="q">{final.question}</div>}
+          </>
+        ) : live ? (
+          <div className="working">
+            <span className="dot" /> {tools.length ? `${tools[tools.length - 1]!.name}…` : "Thinking…"}
+          </div>
+        ) : null}
+        {(t.error || (errEv && !final)) && <div className="err">{t.error ?? errEv?.message}</div>}
+        {(tools.length > 0 || thinking) && (
+          <details open={live}>
+            <summary>
+              {tools.length} tool call{tools.length === 1 ? "" : "s"}
+              {final ? ` · ${(final.durationMs / 1000).toFixed(1)} s` : ""}
+            </summary>
+            {t.events.map((e, i) => (
+              <EventRow key={i} e={e} />
+            ))}
+          </details>
+        )}
+      </div>
     </>
   );
 }
 
 function EventRow({ e }: { e: Ev }) {
   switch (e.type) {
-    case "started":
-      return <div className="ev muted">Run started · {e.isMock ? "MOCK planner" : e.model}</div>;
     case "model":
-      return e.text ? <div className="ev muted">💬 {e.text}</div> : null;
+      return e.text ? <div className="step muted">💬 {e.text}</div> : null;
     case "tool_started":
       return (
-        <div className="ev">
-          → <span className="name">{e.name}</span>{" "}
-          <details style={{ display: "inline" }}><summary>args</summary><code style={{ fontSize: 11, wordBreak: "break-all" }}>{JSON.stringify(e.args)}</code></details>
-        </div>
+        <details className="step args">
+          <summary>→ {e.name}</summary>
+          <code>{JSON.stringify(e.args)}</code>
+        </details>
       );
     case "tool_result":
-      return <div className={`ev ${e.ok ? "ok" : "bad"}`}>{e.ok ? "✓" : "✗"} <span className="name">{e.name}</span> {e.summary} <span className="muted">({e.ms} ms)</span></div>;
-    case "verification":
       return (
-        <div className="ev">
-          <span className="muted">verify ({e.tool}):</span>
-          {(e.results as { assertion: string; pass: boolean }[]).map((r, i) => <div key={i} className={r.pass ? "ok" : "bad"} style={{ paddingLeft: 12 }}>{r.pass ? "✓" : "✗"} {r.assertion}</div>)}
+        <div className={`step ${e.ok ? "ok" : "bad"}`}>
+          {e.ok ? "✓" : "✗"} {e.name} <span className="muted">{e.summary}</span>
         </div>
       );
-    case "error":
-      return <div className="ev bad">Error: {e.message}</div>;
-    case "undo":
-      return <div className={`ev ${e.ok ? "ok" : "warn"}`}>↶ {e.message}</div>;
+    case "verification":
+      return (
+        <div className="step">
+          {(e.results as { assertion: string; pass: boolean }[]).map((r, i) => (
+            <div key={i} className={r.pass ? "ok" : "bad"}>
+              {r.pass ? "✓" : "✗"} {r.assertion}
+            </div>
+          ))}
+        </div>
+      );
     default:
       return null;
   }

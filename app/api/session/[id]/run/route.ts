@@ -3,9 +3,9 @@ import { owner, requireSameOrigin, readJson, errorResponse, ipHash } from "@/lib
 import { prepareRun, executeRun, HttpError } from "@/lib/session/service";
 
 export const runtime = "nodejs";
-export const maxDuration = 60;
+export const maxDuration = 300;
 
-const Body = z.object({ instruction: z.string().min(1).max(4000), requestId: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/), useSavedRecipe: z.boolean().optional() }).strict();
+const Body = z.object({ instruction: z.string().min(1).max(20000), requestId: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/), useSavedRecipe: z.boolean().optional() }).strict();
 
 // Streams NDJSON events: started, model, tool_started, tool_result, verification, final, error.
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
@@ -14,7 +14,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   try {
     requireSameOrigin(req);
     const { id } = await ctx.params;
-    body = await readJson(req, Body, 10_000);
+    body = await readJson(req, Body, 60_000);
     const o = await owner(false);
     prep = await prepareRun(id, o.ownerId, ipHash(req), body.instruction, body.requestId, body.useSavedRecipe === true);
   } catch (e) {
