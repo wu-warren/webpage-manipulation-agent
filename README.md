@@ -155,7 +155,7 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | Browser egress policy: allowlist navigation, private/metadata IPs, WebSockets, popups, downloads | Verified (local Chromium) | `tests/browser/security.test.ts`, `tests/unit/security.test.ts` |
 | OKF: curated recipe retrieval, safe parser, linked bundle export (ZIP), single-recipe import, recipe reuse | Verified | `tests/unit/okf.test.ts`, smoke test |
 | UI: screenshot preview, streaming trace, verification, undo, export/import | Verified manually (local mode, mock planner) | Smoke test |
-| **Interactive live view** (frames over SSE, click/scroll/type replayed in the isolated page, input rules, navigation sync) | **Verified locally** (2026-12-03, branch `live-browser`): browser tests, a manual check in `npm run dev`, and an SSE smoke test on a production build (`next start`). **Not verified behind Azure ingress yet.** | `tests/browser/live.test.ts` |
+| **Interactive live view** (frames over SSE, click/scroll/type replayed in the isolated page, input rules, navigation sync) | **Verified live** (2026-12-03, commit `2965985`): frames stream through Azure ingress, input works, and a real Parley run's edits appeared in the live view; also browser tests and a manual local check | `tests/browser/live.test.ts`, deploy status below |
 | **MIT Parley runtime model** | **Verified live** (2026-12-03): `https://parley.api.mit.edu/v1`, `gpt-5.4-mini`, OpenAI style, native tool calls. A real run on fixture A (unit prices + sort) ended `verified`. The Anthropic style returns 404 on Parley. | `scripts/parley-smoke.ts --probe`, `scripts/debug-run.ts` |
 | **Single-server mode** (`APP_MODE=server`: one always-on container with in-process Chromium; no Browserbase or Redis needed) | Verified locally (`next start` with server settings). The Docker image itself is not built yet (no Docker on the dev machine). | Curl smoke test; capacity and sweeper browser test |
 | **Azure Container Apps deploy** (free via Azure for Students) | **Verified live** (2026-12-03): auto-deploy from `main`; real Parley runs on a fixture and on bbc.com ended `verified` at the public URL | `.github/workflows/deploy-azure.yml`, [Deployment](#deployment) |
@@ -170,7 +170,7 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 >
 > **Before your session ends, you must update this section for the agent after you.** Follow the [handoff protocol](#handoff-protocol) at the end of this section.
 
-**Last updated:** 2026-12-03 ~21:00 EST by Claude Code (Opus 5.5) on Luca's shift, branch `live-browser` (not merged into `main` and not deployed when written).
+**Last updated:** 2026-12-03 ~21:20 EST by Claude Code (Opus 5.5) on Luca's shift, branch `main` (live view merged from `live-browser` and deployed).
 
 ### Current state
 
@@ -181,10 +181,16 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | Public URL | `https://webpage-agent.ashyriver-c4e172e2.northcentralus.azurecontainerapps.io`. See "Deploy status" below. |
 | Deploy pipeline | Push to `main` → `.github/workflows/deploy-azure.yml`: test, then build, then push to ACR, then roll the Container App, then the health check. Teammates need GitHub write access only. |
 | Allowed sites | `APPROVED_DOMAINS=*` (any public https site), chosen by the project owner. See `knowledge/security/threat-model.md`. |
-| Interactive live browser | **Implemented and verified locally** on branch `live-browser` (see "Live view" under [Architecture](#architecture)). Not deployed: merging to `main` deploys it. |
+| Interactive live browser | **Deployed and verified live** (commit `2965985`). See "Live view" under [Architecture](#architecture) and the deploy status below. |
 | Real-model evals | **Not run.** The blind set (`fixtures/blind`, B01–B08) has never been run or tuned against. |
 
-**Deploy status (verified 2026-12-03, commit `50e511c`):**
+**Deploy status, live view (verified 2026-12-03, commit `2965985`):**
+
+- The GitHub Actions deploy succeeded (test 28 s, deploy 3 m 37 s); `/api/health` returned `{"ok":true,"mode":"server","missingConfig":[]}`.
+- `curl` against the public URL: the `…/live` stream returned `text/event-stream` with `cache-control: no-store, no-transform`, and frames arrived incrementally (not buffered by Azure ingress). A wheel input returned `{"ok":true}` and produced new frames. Input with a foreign `Origin` was rejected (403 `bad_origin`), and the stream without the owner cookie returned 404.
+- In a browser: the LIVE badge showed on fixture A. A real run of "Add unit prices per oz and sort by best value" (`parley:gpt-5.6-luna`) ended `verified` in 11.6 s (3 tool calls, 5567+215 tokens). Labels and the new order appeared in the live view while the run was still going, and Undo restored the original live.
+
+**Earlier deploy status (verified 2026-12-03, commit `50e511c`):**
 
 - The GitHub Actions deploy succeeded (test, then deploy).
 - `/api/health` returned `{"ok":true,"mode":"server","missingConfig":[]}`.
@@ -212,11 +218,7 @@ To re-check, run `gh run list -R wu-warren/webpage-manipulation-agent` and `curl
 
 ### Priority work queue
 
-1. **Ship the live view.** It is on branch `live-browser`.
-   - Merge into `main` (this deploys), then check the public URL in a clean browser: the LIVE badge appears, frames move when you scroll, and a run's edits appear live.
-   - Azure Container Apps ingress must pass the SSE stream through unbuffered. Locally `next start` streams fine. If frames do not arrive behind Azure, the UI falls back to screenshots on its own.
-   - Confirm the input rules with the owner. Implemented defaults: block password/card/file/frame typing; stop form submits except GET site searches; navigating to a new document discards agent edits.
-   - It was built with SSE + POST rather than the originally specified custom WebSocket server. The reasons are in `knowledge/log.md`.
+1. **Confirm the live-view input rules with the owner.** These are implemented defaults: block password/card/file/frame typing; stop form submits except GET site searches; navigating to a new document discards agent edits. The live view is deployed. It uses SSE + POST rather than the originally specified custom WebSocket server; the reasons are in `knowledge/log.md`.
 2. **Real-model evals.**
    - Run `npm run eval -- --set all` (held-out H01–H12 plus blind B01–B08). It costs MIT Parley credits, roughly cents to about $1.
    - Record results in `evals/REPORT.md`: model, timestamp, pass counts, failure modes and whether rollback worked.

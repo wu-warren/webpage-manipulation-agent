@@ -1,6 +1,7 @@
 # Change history
 
 ## 2026-12-03
+* **Verify**: live view deployed (merged `live-browser` into `main`, commit 2965985; Azure deploy succeeded). On the public URL, SSE frames arrive incrementally through Azure ingress; input works; foreign Origin gets 403 and a cookieless stream gets 404. A real Parley run (gpt-5.6-luna) on fixture A ended `verified` in 11.6 s with edits visible live, and Undo restored the page live.
 * **Create**: interactive live view (branch `live-browser`). Frames via CDP screencast over Server-Sent Events (`GET /api/session/[id]/live`), input via `POST /api/session/[id]/input`, replayed with Playwright mouse/keyboard. UI: live surface with click, scroll and typing; screenshot fallback.
 * **Decision**: SSE + POST instead of the planned custom Node server with WebSockets. Same live result, but no new entrypoint or Dockerfile change, and every input request reuses the existing ownership, Origin, schema and lock checks. Needs `Cache-Control: no-transform` so compression does not buffer the stream (verified on `next start`).
 * **Decision**: proposed owner rules adopted as defaults, still to confirm with the owner: typing into password, card/sensitive, file and embedded-frame fields is blocked; form submits are stopped (GET site-search forms allowed); non-GET navigations are aborted at egress; navigating to a new document discards earlier agent edits, and the person is told.
