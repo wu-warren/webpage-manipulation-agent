@@ -312,7 +312,7 @@ Dev helpers: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices p
 |---|---|---|
 | `APP_MODE` | yes | `local`: your machine; mock planner allowed. `server`: one always-on public container with in-process Chromium and in-memory store; signing secret required; mock refused; Secure cookies. `production`: serverless or multi-instance; Browserbase + Upstash required, fails closed without them. |
 | `PUBLIC_ORIGIN` | server/production | Public origin, e.g. `https://<user>-<space>.hf.space`. POST/DELETE requests must carry exactly this `Origin` (CSRF protection behind proxies). |
-| `MAX_BROWSER_SESSIONS` | no | Concurrent isolated browser contexts = concurrent users in local/server mode (default 10; settable up to 1000). Each context costs roughly 100–300 MB of RAM, so size the container accordingly. Idle contexts are closed after TTL + 60 s. |
+| `MAX_BROWSER_SESSIONS` | no | Concurrent isolated browser contexts = concurrent users in local/server mode (default 50; settable up to 1000). Each context costs roughly 100–300 MB of RAM, so size the container accordingly (the Azure app runs 4 CPU / 8 GiB, the largest single container on the Consumption plan). Idle contexts are closed after TTL + 60 s. |
 | `CHROMIUM_NO_SANDBOX` | no | `1` only in containers that can't run Chromium's sandbox (the Dockerfile sets it) |
 | `WMA_DISABLED` | no | `1` = global kill switch (503 on session/run) |
 | `PARLEY_API_KEY` | for real runs | MIT Parley key (from https://parley.mit.edu, "Parley API") |
@@ -331,7 +331,7 @@ Dev helpers: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices p
 | `SESSION_TTL_SECONDS` | no | Session lifetime (default 600) |
 | `BRAVE_SEARCH_API_KEY` | no | Brave Search API key for address-bar search (results page rendered by the app at `https://search.wma.invalid`, a virtual host served inside the remote browser). On Azure store it as a secret (below). |
 | `SEARCH_URL` | no | Search URL used when there is no Brave key, or to override it (query appended). Default `https://www.google.com/search?q=`. |
-| `RATE_LIMIT_RUNS_PER_HOUR`, `RATE_LIMIT_SESSIONS_PER_HOUR`, `GLOBAL_RUNS_PER_DAY` | no | Per-owner runs/hour (default 500), page opens/hour (default 1000), global runs/day (default 20000). Per-IP limits are 3× the per-owner limits. |
+| `RATE_LIMIT_RUNS_PER_HOUR`, `RATE_LIMIT_SESSIONS_PER_HOUR`, `GLOBAL_RUNS_PER_DAY` | no | Per-owner runs/hour (default 600), page opens/hour (default 1000), global runs/day (default 1000). Per-IP limits are 3× the per-owner limits. |
 
 ### MIT Parley setup
 
@@ -560,7 +560,7 @@ Teammates need **GitHub write access only**. They need no Azure account and no s
 | Resource group | `webpage-agent-rg` | Region policy for student subscriptions allows only swedencentral, canadacentral, norwayeast, belgiumcentral and northcentralus |
 | Container registry (Basic, about $5/month of credit) | `wmaagent647ffe` | ACR Tasks (cloud builds) are blocked on student subscriptions, so images are built in GitHub Actions |
 | Container Apps environment | `webpage-agent-env` | Must be `WorkloadProfiles` mode. The CLI now creates "Express" environments, which do not support managed identity. Created with an ARM `PUT` setting `environmentMode: WorkloadProfiles`. |
-| Container App | `webpage-agent` | 1 vCPU / 2 GiB, min 0 and max 1 replica (scales to zero when idle; the first request waits for a cold start), system identity with AcrPull, secrets `parley-api-key` and `session-signing-secret` |
+| Container App | `webpage-agent` | 4 vCPU / 8 GiB (raised 2026-12-04 for 50 sessions; about $13/day at most if busy around the clock), min 0 and max 1 replica (sessions live in one container, so do not add replicas) (scales to zero when idle; the first request waits for a cold start), system identity with AcrPull, secrets `parley-api-key` and `session-signing-secret` |
 | Entra app registration | `webpage-agent-github-deploy` | Federated credential `repo:wu-warren/webpage-manipulation-agent:ref:refs/heads/main`; roles Contributor (resource group) and AcrPush (registry) |
 
 **GitHub repo variables** (not secrets; OIDC needs none): `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZ_RG`, `AZ_APP`, `ACR_NAME`.
