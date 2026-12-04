@@ -3,10 +3,11 @@
 // pipeline, UI and tools can be exercised offline. Results produced with it are not end-to-end model evidence.
 import type { Completion, Message, ModelProvider, ToolCall } from "../provider";
 
-type Intent = "unit_price" | "hide" | "readability" | "table" | "filter" | "motion" | "unknown";
+type Intent = "unit_price" | "hide" | "readability" | "table" | "filter" | "motion" | "translate" | "unknown";
 
 export function classify(instruction: string): Intent {
   const s = instruction.toLowerCase();
+  if (/\btranslat/.test(s)) return "translate";
   if (/\b(animations?|animated|motion|epilep\w*|seizures?|gifs?|flashing|vestibular)\b/.test(s)) return "motion";
   if (/unit price|per (oz|ounce|gram|g|lb|pound|ml|liter|litre|unit|100)|best value|price per|cheapest per/.test(s)) return "unit_price";
   if (/\btable\b|catalog|spreadsheet/.test(s)) return "table";
@@ -83,6 +84,13 @@ export class MockScriptedProvider implements ModelProvider {
       if (n("reduce_motion") === 0) return call("reduce_motion", {});
       const still = last?.data?.stillMoving;
       return finish(last?.ok ? "done" : "cannot_do", last?.ok ? `${last.data.summary}.${still ? ` Still moving: ${JSON.stringify(still).slice(0, 300)}` : ""}` : `Could not reduce motion: ${last?.error?.message ?? "unknown"}`);
+    }
+    if (intent === "translate") {
+      if (n("translate_page") === 0) {
+        const lang = s.match(/\b(?:into|to)\s+([a-z][a-z -]{1,28}?)\s*(?:[.,!]|$)/)?.[1] ?? "english";
+        return call("translate_page", { targetLanguage: lang.charAt(0).toUpperCase() + lang.slice(1) });
+      }
+      return finish(last?.ok ? "done" : "cannot_do", last?.ok ? `Translation: ${last.data.summary}.` : `Translation failed: ${last?.error?.message}`);
     }
 
     if (intent === "hide") {

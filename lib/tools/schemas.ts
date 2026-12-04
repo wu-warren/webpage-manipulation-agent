@@ -13,6 +13,12 @@ export const Styles = z
   .refine((o) => Object.keys(o).length > 0 && Object.keys(o).length <= 60, "1-60 properties");
 
 const LabelText = z.string().min(1).max(1000);
+// Checked with refine (not a JSON-schema pattern) so the \p{L} class never reaches provider schema validators.
+const LanguageName = z
+  .string()
+  .min(2)
+  .max(30)
+  .refine((s) => /^\p{L}[\p{L} -]*$/u.test(s), "letters, spaces and hyphens only, e.g. English");
 
 const Field = z.object({
   name: z.string().regex(/^[a-z][a-z0-9_]{0,23}$/),
@@ -104,6 +110,13 @@ export const TOOL_SCHEMAS = {
       ref: Ref.optional().describe("limit edits to this element (e.g. the ingredients list)"),
     })
     .strict(),
+  translate_page: z
+    .object({
+      targetLanguage: LanguageName.describe("language to translate into, e.g. English"),
+      ref: Ref.optional().describe("translate only this element; omit for the whole page"),
+      sourceLanguage: LanguageName.optional().describe("optional; detected automatically"),
+    })
+    .strict(),
   set_text: z.object({ ref: Ref, text: z.string().max(50000) }).strict(),
   set_html: z.object({ ref: Ref, html: z.string().max(100000) }).strict(),
   insert_html: z.object({ anchorRef: Ref, position: z.enum(["before", "after", "prepend", "append"]), html: z.string().min(1).max(100000) }).strict(),
@@ -173,7 +186,7 @@ export type ToolName = keyof typeof TOOL_SCHEMAS;
 export const TOOL_NAMES = Object.keys(TOOL_SCHEMAS) as ToolName[];
 export const MUTATING: ReadonlySet<ToolName> = new Set([
   "compare_unit_prices", "hide_elements", "set_styles", "readability", "add_labels", "reorder_group", "filter_group", "render_table",
-  "replace_text", "convert_recipe_units", "block_ads", "set_text", "set_html", "insert_html", "add_summary", "remove_elements", "set_attributes", "add_css", "reduce_motion", "run_script",
+  "replace_text", "translate_page", "convert_recipe_units", "block_ads", "set_text", "set_html", "insert_html", "add_summary", "remove_elements", "set_attributes", "add_css", "reduce_motion", "run_script",
   "click", "type_text", "press_key", "navigate", "go_back", "go_forward", "reload",
 ]);
 /** Tools whose effects the undo journal cannot reverse. */
@@ -196,6 +209,8 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   block_ads: "Remove ads and popups in one call: hides known ad-network slots (Google/DFP, Taboola, Outbrain...), ad-sized iframes, modal dialogs, newsletter/cookie/signup popups with close buttons, full-screen overlays and backdrops; re-enables page scrolling; and keeps blocking popups that appear later. Never hides main content, header or navigation. Reversible with one undo. ALWAYS use this for requests to remove ads, popups, banners or overlays.",
   convert_recipe_units: "Convert recipe measurements deterministically (and optionally scale). Knows ingredient densities: dry ingredients (flour, sugar, baking soda, salt, butter...) become grams in metric and cups/spoons in US; liquids become ml or cups; oven temperatures become °C/°F. Converts EVERY measure in a line (method sentences too) and, when scaling, also scales counted items like '2 large eggs'. Keeps the original measure in parentheses. Only yield lines ('Makes 12', 'Serves 4') need replace_text. Pass the lines exactly as on the page; it edits them in place (reversible) and reports each conversion. ALWAYS use this for recipe unit conversion or scaling instead of computing numbers yourself.",
   replace_text: "Edit existing page text in place: find text (literal, or regex=true) and replace it, across the whole page or within ref. Works across inline tags (links, bold). Use this for rewording, translating, correcting or changing any text, numbers or prices. Reversible.",
+  translate_page:
+    "Translate all visible text of the page (or of ref) into targetLanguage in ONE call: collects text segments, translates them in batches with the model, keeps numbers/prices/links unchanged, writes them in place and verifies. Reports translated/skipped counts. Reversible.",
   set_text: "Replace ALL content of an element with plain text (drops its child elements). Reversible.",
   set_html: "Replace the inner HTML of an element (rewrite a section, restructure content). Scripts inside are not executed. Reversible.",
   insert_html: "Insert new HTML before/after/inside (prepend/append) an anchor element: new paragraphs, banners, images, lists. Returns refs of inserted elements. Reversible. For summaries use add_summary.",

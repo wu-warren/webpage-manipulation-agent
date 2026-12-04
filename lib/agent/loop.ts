@@ -7,6 +7,7 @@ import { TOOL_SCHEMAS, TOOL_DESCRIPTIONS, TOOL_NAMES, type ToolName } from "../t
 import { ToolExecutor, newRunState, isMutating, type RunState, type StepRecord, type VerificationRecord } from "../tools/executor";
 import { callRuntime, evaluateWithTimeout } from "../runtime/bridge";
 import { settlePage } from "../browser/settle";
+import { ModelTranslator, type Translator } from "../tools/translate";
 
 export type RunStatus = "verified" | "applied" | "no_change" | "needs_clarification" | "refused" | "failed" | "partial";
 
@@ -123,17 +124,22 @@ export async function runAgent(opts: {
   /** Run inspect_page before the first model call and hand the result over as if the model had called it
    * (saves one model round). Default on; AGENT_PRE_INSPECT=0 turns it off. */
   preInspect?: boolean;
+  /** Override the translator for translate_page (tests inject a deterministic one; null = none). */
+  translator?: Translator | null;
 }): Promise<RunSummary> {
   const t0 = Date.now();
   const { provider, limits, emit } = opts;
   const state = opts.state ?? newRunState(opts.txId);
-  const exec = new ToolExecutor(opts.page, opts.runtimeKey, state);
+  const timeout = AbortSignal.timeout(limits.runTimeoutMs);
+  const signal = AbortSignal.any([opts.signal, timeout]);
+  // translate_page uses the same model through tool-less sub-calls; the mock planner has no translator.
+  const translator = opts.translator !== undefined ? opts.translator ?? undefined : provider.isMock ? undefined : new ModelTranslator(provider);
+  const exec = new ToolExecutor(opts.page, opts.runtimeKey, state, { translator, signal, deadline: t0 + limits.runTimeoutMs });
+  const subUsage0 = { ...state.subUsage };
   const messages: Message[] = [{ role: "user", content: userMessage(opts.instruction, opts.recipeHints) }];
   const toolCalls: RunSummary["toolCalls"] = [];
   const usage = { inputTokens: 0, outputTokens: 0, reasoningTokens: 0 };
   const timing: RunSummary["timing"] = { settleMs: 0, modelMs: 0, toolMs: 0, roundModelMs: [] };
-  const timeout = AbortSignal.timeout(limits.runTimeoutMs);
-  const signal = AbortSignal.any([opts.signal, timeout]);
   let rounds = 0;
   let repairs = 0;
   let nudged = false;
@@ -305,6 +311,8 @@ export async function runAgent(opts: {
   } else {
     status = stepIds.length ? "verified" : state.unjournaled.length ? "applied" : "no_change";
   }
+  usage.inputTokens += state.subUsage.inputTokens - subUsage0.inputTokens;
+  usage.outputTokens += state.subUsage.outputTokens - subUsage0.outputTokens;
 
   const summary: RunSummary = {
     status,

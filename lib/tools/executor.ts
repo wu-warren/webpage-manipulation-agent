@@ -11,6 +11,17 @@ import { styleMatches } from "./style-match";
 import { convertRecipeLines } from "./recipe-units";
 import { enableNetworkAdBlock } from "../browser/guard";
 import { parseSummaryText, cleanHeading, layoutProblems, SUMMARY_MAX_ITEMS, type SummaryItem, type LayoutMetrics } from "./summary";
+import { DEFAULT_TRANSLATE_LIMITS, checkTranslation, languageCode, translateSegments, type TranslateLimits, type Translator } from "./translate";
+
+export interface ExecutorOptions {
+  /** Model-backed translator for translate_page (omitted in mock mode and most tests). */
+  translator?: Translator;
+  /** The run's abort signal (cancel/timeout), passed to translation sub-calls. */
+  signal?: AbortSignal;
+  /** Epoch ms when the run times out: translate_page stops early enough to apply, verify and finish. */
+  deadline?: number;
+  translateLimits?: Partial<TranslateLimits>;
+}
 
 export interface ToolResult { ok: boolean; data?: unknown; error?: { code: string; message: string }; warnings?: string[] }
 
@@ -65,6 +76,8 @@ export interface RunState {
   navigated: boolean;
   /** Clipped main-content text before this run's first change; `text_not_clipped` counts only blocks clipped since. */
   clipBaseline: ClipSnapshot | null;
+  /** Tokens used by model sub-calls inside tools (translate_page), added to the run's usage. */
+  subUsage: { inputTokens: number; outputTokens: number };
 }
 export interface PageProfile {
   title: string | null;
@@ -77,7 +90,7 @@ export interface PageProfile {
 }
 
 export function newRunState(txId: string): RunState {
-  return { txId, datasets: new Map(), calcs: new Map(), steps: [], verifications: [], baseline: null, usedSteps: [], unjournaled: [], navigated: false, clipBaseline: null, profile: { title: null, url: null, hasMainContent: null, landmarks: null, distractionCandidates: null, groups: [], extractedFields: [] } };
+  return { txId, datasets: new Map(), calcs: new Map(), steps: [], verifications: [], baseline: null, usedSteps: [], unjournaled: [], navigated: false, clipBaseline: null, subUsage: { inputTokens: 0, outputTokens: 0 }, profile: { title: null, url: null, hasMainContent: null, landmarks: null, distractionCandidates: null, groups: [], extractedFields: [] } };
 }
 
 const sid = (p: string) => `${p}_${randomBytes(5).toString("hex")}`;
@@ -92,7 +105,7 @@ const sid = (p: string) => `${p}_${randomBytes(5).toString("hex")}`;
  */
 export const TEXT_CHANGING_TOOLS: ReadonlySet<string> = new Set([
   "reorder_group", "filter_group", "add_labels", "render_table", "compare_unit_prices",
-  "replace_text", "set_text", "set_html", "insert_html", "add_summary", "remove_elements", "set_attributes",
+  "replace_text", "translate_page", "convert_recipe_units", "reduce_motion", "set_text", "set_html", "insert_html", "add_summary", "remove_elements", "set_attributes",
   "run_script", "click", "type_text", "press_key", "scroll", "wait", "undo_last_step",
 ]);
 
@@ -211,7 +224,7 @@ const DIFF_REGIONS_JS = `async (a, b, cssW) => {
 
 
 export class ToolExecutor {
-  constructor(private page: Page, private key: string, private state: RunState) {}
+  constructor(private page: Page, private key: string, private state: RunState, private opts: ExecutorOptions = {}) {}
 
   private rt<T = any>(name: string, args: unknown) {
     return callRuntime<T>(this.page, this.key, name, args);
@@ -560,6 +573,8 @@ export class ToolExecutor {
         if (applied.length === 0) return err("nothing_converted", `No lines changed. ${skipped.slice(0, 5).map((s) => `"${s.line}": ${s.why}`).join("; ")}`.slice(0, 600));
         return { ok: true, data: { converted: applied.length, skipped: skipped.length, applied: applied.slice(0, 40), skippedLines: skipped.slice(0, 20) } };
       }
+      case "translate_page":
+        return this.translatePage(a);
 
       case "set_text":
       case "set_html": {
@@ -770,6 +785,128 @@ export class ToolExecutor {
     }
   }
 
+  /**
+   * translate_page: collect visible text segments (fixed runtime code), translate them in bounded batches with the
+   * run's model, keep the original for any segment whose translation changes a number or is implausibly long,
+   * write the rest as journaled text patches, then verify the DOM independently. Failed verification rolls back.
+   */
+  private async translatePage(a: { targetLanguage: string; ref?: string; sourceLanguage?: string }): Promise<ToolResult> {
+    const translator = this.opts.translator;
+    if (!translator) return err("no_translator", "translate_page needs the model translator, which is not available in this run (mock planner or test). Nothing was changed.");
+    const L = { ...DEFAULT_TRANSLATE_LIMITS, ...this.opts.translateLimits };
+    type Seg = { id: string; text: string; fixed?: boolean };
+    const c = await this.rt<{ collectionId: string; scope: string; segments: Seg[]; nodes: number; chars: number; skipped: Record<string, number>; truncated: Record<string, unknown>; unsupported: Record<string, number> }>(
+      "collect_text_segments",
+      { ref: a.ref, maxSegments: L.maxSegments, maxChars: L.maxSegmentChars, maxTotalChars: L.maxTotalChars, to: a.targetLanguage.toLowerCase() },
+    );
+    if (!c.ok) return c;
+    const col = c.data;
+    const toTranslate = col.segments.filter((s) => !s.fixed);
+    const collected = { scope: col.scope, textNodes: col.nodes, segments: toTranslate.length, chars: col.chars, excluded: col.skipped, truncated: col.truncated, unsupported: col.unsupported };
+    if (!toTranslate.length) {
+      const done = col.skipped.alreadyTranslated ? ` ${col.skipped.alreadyTranslated} text nodes are already translated into ${a.targetLanguage}.` : "";
+      return { ok: false, error: { code: "nothing_to_translate", message: `No untranslated visible text with letters in ${a.ref ? "that element" : "the page"}.${done}` }, data: collected };
+    }
+
+    // Stop translating early enough to apply, verify and let the model finish inside the run's own timeout.
+    const RESERVE_MS = 10_000;
+    const budget = Math.min(L.timeBudgetMs, (this.opts.deadline ?? Infinity) - Date.now() - RESERVE_MS);
+    if (budget < 5_000) return err("no_time", "Not enough time left in this run to translate; nothing was changed. Ask again in a new run.");
+    const signal = this.opts.signal ?? new AbortController().signal;
+    const tr = await translateSegments(translator, toTranslate, {
+      targetLanguage: a.targetLanguage, sourceLanguage: a.sourceLanguage, signal: AbortSignal.any([signal, AbortSignal.timeout(budget)]), limits: { ...L, timeBudgetMs: budget },
+    });
+    this.state.subUsage.inputTokens += tr.usage.inputTokens;
+    this.state.subUsage.outputTokens += tr.usage.outputTokens;
+    if (signal.aborted) return err("aborted", "The run was cancelled or timed out during translation; nothing was changed.");
+    const stoppedEarly = tr.errors.some((e) => /time limit|time budget/.test(e));
+    const batches = { total: tr.batches, failed: tr.failedBatches, retried: tr.retried, errors: tr.errors };
+
+    // Safety gate per segment: a translation may never change a number (digit-run multiset) or balloon in size.
+    const skipped = { numbersChanged: 0, tooLong: 0, empty: 0, batchFailed: tr.failedSegments, changedOnPage: 0 };
+    const key = { numbers_changed: "numbersChanged", too_long: "tooLong", empty: "empty" } as const;
+    const accepted = new Map<string, string>();
+    const rejected: { before: string; after: string; why: string }[] = [];
+    const same: string[] = [];
+    for (const s of toTranslate) {
+      const raw = tr.translations.get(s.id);
+      if (raw === undefined) continue;
+      const t = raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").replace(/[ \t\n\r\f]+/g, " ").trim();
+      const problem = checkTranslation(s.text, t);
+      if (problem) {
+        skipped[key[problem]]++;
+        if (rejected.length < 5) rejected.push({ before: s.text.slice(0, 80), after: t.slice(0, 80), why: problem });
+      } else if (t === s.text) same.push(s.id);
+      else accepted.set(s.id, t);
+    }
+    const unchanged = same.length;
+    if (!accepted.size && unchanged === toTranslate.length)
+      return { ok: true, data: { summary: `nothing to change: all ${unchanged} text segments already read as ${a.targetLanguage} (names, brands)`, unchanged, collected } };
+    if (!accepted.size) return { ok: false, error: { code: "nothing_translated", message: `No segment was translated (batch failures: ${batches.failed}${batches.errors.length ? ` — ${batches.errors.join("; ")}` : ""}).` }, data: { ...collected, skipped, unchanged, batches } };
+
+    const lang = languageCode(a.targetLanguage);
+    const ap = await this.rt<{ stepId: string; written: number[]; changedOnPage: number[]; lang: string | null; langOn: string }>("apply_text_segments", {
+      collectionId: col.collectionId, items: [...accepted].map(([id, text]) => ({ id, text })), same, lang, to: a.targetLanguage.toLowerCase(), txId: this.state.txId,
+    });
+    if (!ap.ok) return ap;
+    const written = new Set(ap.data.written);
+    const nodeOf = (id: string) => Number(id.split(".")[0]);
+    const translated = [...accepted.keys()].filter((id) => written.has(nodeOf(id))).length;
+    skipped.changedOnPage = accepted.size - translated;
+    if (!written.size) {
+      await this.rt("undo_steps", { stepIds: [ap.data.stepId] });
+      return err("page_changed", "The page replaced its text while it was being translated; nothing was changed. Try again.");
+    }
+
+    // Independent check: every written text node now holds exactly its planned text; link targets are unchanged.
+    const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+    const o = await this.rt<any[]>("observe", { queries: [{ type: "segments", collectionId: col.collectionId }] });
+    const ob = o.ok ? o.data[0] : null;
+    const results: VerificationRecord[] = [];
+    const check = (assertion: string, pass: boolean, expected: unknown, actual: unknown) => results.push({ tool: "translate_page", assertion, pass, expected, actual });
+    if (!ob?.ok) check("translations_applied", false, "segments readable", ob?.error ?? (o.ok ? "error" : o.error.code));
+    else {
+      const parts = new Map<number, Seg[]>();
+      for (const s of col.segments) {
+        const n = nodeOf(s.id);
+        if (!parts.has(n)) parts.set(n, []);
+        parts.get(n)!.push(s);
+      }
+      let mismatched = 0, detached = 0;
+      let example: { want: string; got: string } | null = null;
+      for (const n of written) {
+        const want = norm(parts.get(n)!.map((p) => accepted.get(p.id) ?? p.text).join(" "));
+        const now = ob.values[n] as string | null;
+        if (now === null) detached++;
+        else if (norm(now) !== want) {
+          mismatched++;
+          example ??= { want: want.slice(0, 80), got: norm(now).slice(0, 80) };
+        }
+      }
+      check(`translations_applied(${written.size} text nodes)`, mismatched === 0 && detached < written.size, "each text node holds its planned translation", mismatched ? `${mismatched} differ, e.g. ${JSON.stringify(example)}` : `all match${detached ? ` (${detached} since replaced by the page)` : ""}`);
+      check("links_unchanged", ob.links.changed === 0, `${ob.links.checked} link targets unchanged`, `${ob.links.changed} changed`);
+      if (ap.data.lang) check(`lang(${ap.data.langOn})`, ob.lang === ap.data.lang, ap.data.lang, ob.lang);
+    }
+    this.state.verifications.push(...results);
+
+    const why = [
+      [skipped.numbersChanged, "would change a number"], [skipped.tooLong, "too long"], [skipped.empty, "empty"],
+      [skipped.batchFailed, `in ${batches.failed} failed batch(es)`], [skipped.changedOnPage, "changed by the page"],
+    ].filter(([n]) => n).map(([n, w]) => `${n} ${w}`);
+    const notCollected = Number(col.truncated.textNodesNotCollected) || 0;
+    const summary =
+      `translated ${translated} of ${toTranslate.length} text segments into ${a.targetLanguage}` +
+      (why.length ? `; kept original: ${why.join(", ")}` : "") +
+      (notCollected ? `; ${notCollected} more text nodes over the per-call limit` : "") +
+      (stoppedEarly ? "; stopped at the time limit" : "") +
+      (notCollected || stoppedEarly ? " — call translate_page again to translate the rest (already translated text is skipped)" : "");
+    const samples = [...accepted].filter(([id]) => written.has(nodeOf(id))).slice(0, 3).map(([id, t]) => ({ before: toTranslate.find((s) => s.id === id)!.text.slice(0, 80), after: t.slice(0, 80) }));
+    return this.settleStep("translate_page", ap.data.stepId, summary, results, {
+      targetLanguage: a.targetLanguage, lang: ap.data.lang, translated, unchanged, skipped, collected, batches, samples, rejected,
+      notTranslated: "attributes (alt, title, placeholder), hidden or collapsed content, form fields, code, iframes and shadow DOM",
+    });
+  }
+
   private record(name: ToolName, args: any, data: any) {
     const P = this.state.profile;
     if (name === "inspect_page" && data) {
@@ -897,6 +1034,11 @@ export class ToolExecutor {
 
   private async autoVerify(tool: ToolName, stepId: string, summary: string, checks: Check[], extra?: unknown, order?: { groupRef: string; expectedOrder: string[] }, table?: { rows: Record<string, { text: string; href?: string } | null>[]; columns: string[] }): Promise<ToolResult> {
     const results = await this.runAssertions(checks, tool, order, table);
+    return this.settleStep(tool, stepId, summary, results, extra);
+  }
+
+  /** Commit a step whose checks all passed; otherwise undo it and return an error the model can repair from. */
+  private async settleStep(tool: ToolName, stepId: string, summary: string, results: VerificationRecord[], extra?: unknown): Promise<ToolResult> {
     const failed = results.filter((r) => !r.pass);
     if (failed.length) {
       const u = await this.rt<{ ok: boolean; conflicts: string[] }[]>("undo_steps", { stepIds: [stepId] });
