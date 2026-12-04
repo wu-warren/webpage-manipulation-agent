@@ -103,6 +103,7 @@ describe("unit conversion", () => {
   it("metric to US customary with sensible rounding", () => {
     expect(conv("80x28x202 cm", { system: "imperial", ctx: sv })).toBe("31.5×11×79.5 in");
     expect(conv("40 - 59 cm", { system: "imperial", ctx: sv })).toBe("15.7–23.2 in");
+    expect(conv("0 - 39 cm", { system: "imperial", ctx: sv })).toBe("0–15.4 in");
     expect(conv("2 m", { system: "imperial" })).toBe("6.6 ft");
     expect(conv("5 km", { system: "imperial" })).toBe("3.1 mi");
     expect(conv("100g", { system: "imperial" })).toBe("3.5 oz");

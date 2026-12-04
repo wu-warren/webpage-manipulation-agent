@@ -249,7 +249,7 @@ export function parseValue(raw: string, ctx: NumberContext): Parsed | Fail {
     if (g.u1 !== undefined && unitDef(g.u1)?.id !== unit.id) return fail("unparsed", `range mixes ${g.u1} and ${g.u}`);
     const n = nums(false, "n1", "n2", "n3");
     if (!n.ok) return { ...n, kind: unit.kind };
-    if (n.vals.some((v) => v === 0)) return { ...fail("zero", "zero quantity"), kind: unit.kind };
+    if (id === "range" ? n.vals.every((v) => v === 0) : n.vals.some((v) => v === 0)) return { ...fail("zero", "zero quantity"), kind: unit.kind }; // "0 - 39 cm" is a valid range
     return { ok: true, kind: unit.kind, text, unit, amounts: n.vals, shape: id === "tuple" ? "tuple" : id === "range" ? "range" : "single" };
   }
   return fail("unparsed", `no supported value in "${text}"`);

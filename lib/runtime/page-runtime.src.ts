@@ -1169,7 +1169,7 @@ function install(key: string): boolean {
           span.setAttribute("data-wma-for", it.ref);
           span.textContent = it.text;
           if (it.title) span.setAttribute("title", it.title);
-          span.style.cssText = "display:inline-block;margin:0 0 0 6px;padding:0 5px;border-radius:4px;background:#e8eefc;color:#1f3a8a;font:600 12px/1.6 system-ui,sans-serif;letter-spacing:normal;text-transform:none;text-decoration:none;white-space:nowrap;vertical-align:middle;";
+          span.style.cssText = "display:inline-block;margin:0 4px 0 6px;padding:0 5px;border-radius:4px;background:#e8eefc;color:#1f3a8a;font:600 12px/1.6 system-ui,sans-serif;letter-spacing:normal;text-transform:none;text-decoration:none;white-space:normal;max-width:100%;box-sizing:border-box;vertical-align:middle;";
           insert(step, span, it.el, getComputedStyle(it.el).display.startsWith("inline") ? "afterend" : "beforeend");
         }
       });
