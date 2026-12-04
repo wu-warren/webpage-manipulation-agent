@@ -16,7 +16,9 @@ type Patch =
   | { kind: "order"; parent: Element; prev: Node[]; next: Node[] }
   | { kind: "text"; node: Text; prev: string; next: string }
   | { kind: "children"; el: Element; prev: Node[]; next: Node[] }
-  | { kind: "remove"; node: ChildNode; parent: Node; before: Node | null };
+  | { kind: "remove"; node: ChildNode; parent: Node; before: Node | null }
+  /** Effects that are not plain DOM edits (paused media/animations, listeners, observers): fixed runtime closures. */
+  | { kind: "custom"; label: string; undo: () => string | null; intact: () => boolean };
 
 interface Step {
   id: string;
@@ -70,6 +72,7 @@ function install(key: string): boolean {
   const groups = new Map<string, Group>();
   const steps: Step[] = [];
   const ownDetached = new WeakSet<Node>();
+  const agentPlaceholders = new WeakMap<Element, string | null>();
   let targetCounter = 0;
   let externalMutations = 0;
   const observer = new MutationObserver((records) => {
@@ -278,6 +281,7 @@ function install(key: string): boolean {
     step.patches.push({ kind: "style", el, prop, prev, prevPrio, next: el.style.getPropertyValue(prop), nextPrio: prio, hadStyleAttr });
   }
   function setAttr(step: Step, el: Element, name: string, value: string | null) {
+    if (name === "placeholder") agentPlaceholders.set(el, value); // reduce_motion's placeholder pin must not revert this
     const prev = el.getAttribute(name);
     if (value === null) el.removeAttribute(name);
     else el.setAttribute(name, value);
@@ -379,6 +383,7 @@ function install(key: string): boolean {
       }
       case "attr": {
         if (!p.el.isConnected) return "element detached";
+        if (p.name === "placeholder") agentPlaceholders.set(p.el, p.prev);
         if (p.prev === null) p.el.removeAttribute(p.name);
         else p.el.setAttribute(p.name, p.prev);
         return null;
@@ -414,6 +419,13 @@ function install(key: string): boolean {
         }
         for (const n of p.prev) p.parent.appendChild(n);
         return same ? null : "children reordered externally before undo";
+      }
+      case "custom": {
+        try {
+          return p.undo();
+        } catch (e) {
+          return `${p.label}: ${String((e as Error).message).slice(0, 80)}`;
+        }
       }
     }
   }
@@ -702,6 +714,521 @@ function install(key: string): boolean {
     return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
   }
   const COMPUTED_ALLOW = ["display", "visibility", "position", "color", "background-color", "font-size", "font-family", "font-weight", "line-height", "max-width", "margin", "padding", "text-align", "opacity", "z-index"];
+
+  // ---------- motion (reduce_motion) ----------
+  // Fixed code for photosensitive / vestibular users. Infinite animations are frozen in place, finite ones
+  // (fades, slide-ins) are jumped to their end state so content never stays half-faded, videos are paused,
+  // animated images are replaced by a still frame on an agent-owned <canvas> (the <img> is hidden, never
+  // blanked), SVG SMIL and <marquee> are stopped. Every effect is a journaled patch; undo restores exactly what
+  // was running. While the step is applied, content the page adds later is frozen by an agent-owned
+  // MutationObserver and document-level event listeners (event-driven, no polling).
+  const ANIMATED_IMG_RE = /^data:image\/(?:gif|webp|apng)[;,]|\.(?:gif|webp|apng)(?:[?#]|$)/i;
+  const ANIMATED_BG_RE = /url\(["']?(?:data:image\/(?:gif|webp|apng)[;,]|[^"')]*\.(?:gif|webp|apng)(?:[?#][^"')]*)?["']?\))/i;
+  const SMIL_SEL = "animate, animateTransform, animateMotion, animateColor, set";
+  const MEDIA_SEL = "img, video, svg, marquee";
+  const MOTION_ATTR = "data-wma-motion";
+  const MOTION_CAP = 1500; // items frozen per step (infinite-scroll pages)
+  const SIDES = ["top", "right", "bottom", "left"];
+  const FRAME_COPY = [
+    "display", "position", "top", "right", "bottom", "left", "z-index", "float", "clear", "vertical-align", "opacity", "transform",
+    "transform-origin", "filter", "clip-path", "box-shadow", "cursor", "grid-row-start", "grid-row-end", "grid-column-start",
+    "grid-column-end", "flex-grow", "flex-shrink", "flex-basis", "align-self", "justify-self", "order",
+    ...SIDES.flatMap((s) => [`margin-${s}`, `padding-${s}`, `border-${s}-width`, `border-${s}-style`, `border-${s}-color`]),
+    "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius",
+  ];
+  interface Frozen { canvas: HTMLCanvasElement; fit: string; pos: string; inset: number[]; dpr: number; srcKey: string; moves: number; release: () => void }
+  interface MotionCtx {
+    step: Step;
+    root: Element;
+    scoped: boolean;
+    frozen: number;
+    overCap: number;
+    paused: Animation[];
+    stats: { animationsPaused: number; animationsFinished: number; videosPaused: number; autoplayRemoved: number; imagesFrozen: number; svgsPaused: number; marqueesStopped: number };
+  }
+  const frozenImgs = new WeakMap<HTMLImageElement, Frozen>();
+  const canvasImg = new WeakMap<HTMLCanvasElement, HTMLImageElement>();
+  const handledVideos = new WeakSet<HTMLVideoElement>();
+  const stoppedMarquees = new WeakSet<Element>();
+
+  const animatedSrc = (img: HTMLImageElement) => ANIMATED_IMG_RE.test(img.currentSrc || img.src || "");
+  const pxv = (v: string) => (Number.isFinite(parseFloat(v)) ? parseFloat(v) : 0);
+  function animTarget(an: Animation): Element | null {
+    const ef = an.effect as KeyframeEffect | null;
+    return ef && "target" in ef ? (ef.target as Element | null) : null;
+  }
+  function animEnd(an: Animation): number {
+    const t = an.effect ? an.effect.getComputedTiming().endTime : undefined;
+    return t === undefined || t === null ? Infinity : Number(t);
+  }
+  function animInScope(ctx: { root: Element; scoped: boolean }, an: Animation): boolean {
+    if (!ctx.scoped) return true;
+    const t = animTarget(an);
+    return !!t && ctx.root.contains(t);
+  }
+  function animLabel(an: Animation): string {
+    const t = animTarget(an);
+    const a = an as Animation & { animationName?: string; transitionProperty?: string };
+    const what = a.animationName ? `CSS animation "${clean(a.animationName, 40)}"` : a.transitionProperty ? `CSS transition (${clean(a.transitionProperty, 30)})` : "script animation";
+    return `${what} on ${t ? shortDesc(t) : "?"}`;
+  }
+  /** Open shadow roots under root (bounded walk); closed ones are invisible to page scripts too. */
+  function shadowRootsUnder(root: Element): ShadowRoot[] {
+    const out: ShadowRoot[] = [];
+    walk(root, (el) => {
+      if (el.shadowRoot && out.length < 200) out.push(el.shadowRoot);
+    });
+    return out;
+  }
+
+  /** Finite animations jump to their end state (no half-faded content); infinite ones freeze in place. */
+  function settleAnimation(ctx: MotionCtx, an: Animation) {
+    if (Number.isFinite(animEnd(an))) {
+      if (an.playState === "finished") return;
+      try {
+        an.finish();
+        ctx.stats.animationsFinished++;
+      } catch {
+        /* zero playback rate etc.: leave it */
+      }
+      return;
+    }
+    if (an.playState === "running") {
+      an.pause();
+      ctx.paused.push(an);
+    }
+    if (an.playState === "paused") ctx.stats.animationsPaused++;
+  }
+
+  function drawFrame(fr: Frozen, src: CanvasImageSource, nw: number, nh: number): boolean {
+    const g = fr.canvas.getContext("2d");
+    if (!g || !nw || !nh) return false;
+    const [t, r, b, l] = fr.inset.map((v) => v * fr.dpr) as [number, number, number, number];
+    const dw = fr.canvas.width - l - r;
+    const dh = fr.canvas.height - t - b;
+    if (dw <= 0 || dh <= 0) return false;
+    let rw = dw;
+    let rh = dh;
+    if (fr.fit === "contain" || fr.fit === "scale-down" || fr.fit === "cover") {
+      const s = fr.fit === "cover" ? Math.max(dw / nw, dh / nh) : Math.min(dw / nw, dh / nh);
+      rw = nw * s;
+      rh = nh * s;
+      if (fr.fit === "scale-down" && nw * fr.dpr < rw) {
+        rw = nw * fr.dpr;
+        rh = nh * fr.dpr;
+      }
+    } else if (fr.fit === "none") {
+      rw = nw * fr.dpr;
+      rh = nh * fr.dpr;
+    }
+    const [ox, oy] = (fr.pos || "50% 50%").split(/\s+/);
+    const off = (v: string | undefined, free: number) => (!v ? free / 2 : v.endsWith("%") ? (free * parseFloat(v)) / 100 : pxv(v) * fr.dpr);
+    g.clearRect(0, 0, fr.canvas.width, fr.canvas.height);
+    g.save();
+    g.beginPath();
+    g.rect(l, t, dw, dh);
+    g.clip();
+    g.drawImage(src, l + off(ox, dw - rw), t + off(oy, dh - rh), rw, rh);
+    g.restore();
+    return true;
+  }
+
+  /** Replace a loaded animated <img> by a still frame on a same-size canvas; the img is hidden, not changed. */
+  function freezeImg(ctx: MotionCtx, img: HTMLImageElement) {
+    if (frozenImgs.has(img) || !animatedSrc(img) || !img.parentNode) return;
+    if (!img.complete || !img.naturalWidth) return; // the capture-phase load listener freezes it when it arrives
+    if (img.naturalWidth <= 1 && img.naturalHeight <= 1) return; // spacer pixel
+    const cs = getComputedStyle(img);
+    const w = img.offsetWidth;
+    const h = img.offsetHeight;
+    if (cs.display === "none" || !w || !h) return; // not rendered: nothing moves (re-checked on class/style changes)
+    if (ctx.frozen >= MOTION_CAP) {
+      ctx.overCap++;
+      return;
+    }
+    const canvas = document.createElement("canvas");
+    canvas.setAttribute(GEN_ATTR, "motion-frame");
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", clean(img.getAttribute("alt"), 300) || "image (animation paused)");
+    for (const p of FRAME_COPY) canvas.style.setProperty(p, cs.getPropertyValue(p));
+    canvas.style.setProperty("box-sizing", "border-box");
+    canvas.style.setProperty("width", `${w}px`);
+    canvas.style.setProperty("height", `${h}px`);
+    const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), 2);
+    canvas.width = Math.max(1, Math.round(w * dpr));
+    canvas.height = Math.max(1, Math.round(h * dpr));
+    const inset = SIDES.map((s) => pxv(cs.getPropertyValue(`border-${s}-width`)) + pxv(cs.getPropertyValue(`padding-${s}`)));
+    const prev = img.style.getPropertyValue("display");
+    const prevPrio = img.style.getPropertyPriority("display");
+    const hadStyle = img.hasAttribute("style");
+    const fr: Frozen = {
+      canvas, fit: cs.objectFit, pos: cs.objectPosition, inset, dpr, moves: 0,
+      srcKey: `${img.getAttribute("src")}|${img.getAttribute("srcset")}`,
+      release: () => {
+        canvas.remove();
+        if (frozenImgs.get(img) === fr) frozenImgs.delete(img);
+        if (prev) img.style.setProperty("display", prev, prevPrio);
+        else img.style.removeProperty("display");
+        if (!hadStyle && img.getAttribute("style") === "") img.removeAttribute("style");
+      },
+    };
+    try {
+      if (!drawFrame(fr, img, img.naturalWidth, img.naturalHeight)) return;
+    } catch {
+      return; // broken/undecodable image: leave it as it is
+    }
+    img.parentNode.insertBefore(canvas, img);
+    img.style.setProperty("display", "none", "important");
+    frozenImgs.set(img, fr);
+    canvasImg.set(canvas, img);
+    ctx.frozen++;
+    ctx.stats.imagesFrozen++;
+    ctx.step.patches.push({
+      kind: "custom",
+      label: "frozen image",
+      undo: () => {
+        fr.release();
+        return null;
+      },
+      intact: () => !img.isConnected || (canvas.isConnected && img.style.getPropertyValue("display") === "none"),
+    });
+  }
+
+  /** Keep a frozen image's still frame where the image is (the page may move, remove or re-source it). */
+  function syncFrozen(img: HTMLImageElement, ctx: MotionCtx) {
+    const fr = frozenImgs.get(img);
+    if (!fr) return;
+    if (!img.isConnected) {
+      fr.canvas.remove(); // image gone: drop its frame too (no orphaned stills)
+      return;
+    }
+    if (img.previousSibling !== fr.canvas && img.parentNode) {
+      if (++fr.moves > 5) {
+        fr.release(); // the page keeps removing our frame: stop fighting, show the original image
+        return;
+      }
+      img.parentNode.insertBefore(fr.canvas, img);
+    }
+    const key = `${img.getAttribute("src")}|${img.getAttribute("srcset")}`;
+    if (key !== fr.srcKey) {
+      fr.srcKey = key;
+      if (!img.srcset && !ANIMATED_IMG_RE.test(img.src)) {
+        fr.release(); // now a still image format: show the real image
+        return;
+      }
+      // hidden lazy images may never load; load the new source separately and draw its frame
+      const probe = new Image();
+      if (img.crossOrigin !== null) probe.crossOrigin = img.crossOrigin;
+      probe.referrerPolicy = img.referrerPolicy;
+      if (img.srcset) {
+        probe.sizes = img.sizes;
+        probe.srcset = img.srcset;
+      }
+      probe.src = img.src;
+      probe.addEventListener("load", () => {
+        if (frozenImgs.get(img) !== fr || ctx.step.status !== "applied") return;
+        try {
+          drawFrame(fr, probe, probe.naturalWidth, probe.naturalHeight);
+        } catch {
+          /* keep the previous frame */
+        }
+      }, { once: true });
+    }
+  }
+
+  function pauseVideo(ctx: MotionCtx, v: HTMLVideoElement) {
+    if (handledVideos.has(v)) {
+      if (!v.paused) v.pause();
+      return;
+    }
+    const hadAutoplay = v.hasAttribute("autoplay");
+    const wasPlaying = !v.paused && !v.ended;
+    if (!wasPlaying && !hadAutoplay) return; // the capture-phase play listener still stops it if a script starts it
+    const prevAutoplay = v.getAttribute("autoplay");
+    const wouldAutoplay = hadAutoplay && v.paused && !v.ended && v.readyState < 4;
+    if (hadAutoplay) {
+      v.removeAttribute("autoplay");
+      ctx.stats.autoplayRemoved++;
+    }
+    if (!v.paused) v.pause();
+    if (wasPlaying) ctx.stats.videosPaused++;
+    handledVideos.add(v);
+    ctx.step.patches.push({
+      kind: "custom",
+      label: "paused video",
+      undo: () => {
+        handledVideos.delete(v);
+        if (hadAutoplay && !v.hasAttribute("autoplay")) v.setAttribute("autoplay", prevAutoplay ?? "");
+        if ((wasPlaying || wouldAutoplay) && v.isConnected && v.paused) v.play()?.catch(() => {});
+        return null;
+      },
+      intact: () => !v.isConnected || v.paused,
+    });
+  }
+
+  function pauseSvg(ctx: MotionCtx, svg: SVGSVGElement) {
+    if (svg.ownerSVGElement || typeof svg.pauseAnimations !== "function" || svg.animationsPaused() || !svg.querySelector(SMIL_SEL)) return;
+    svg.pauseAnimations();
+    ctx.stats.svgsPaused++;
+    ctx.step.patches.push({
+      kind: "custom",
+      label: "paused SVG animation",
+      undo: () => {
+        if (svg.animationsPaused()) svg.unpauseAnimations();
+        return null;
+      },
+      intact: () => !svg.isConnected || svg.animationsPaused(),
+    });
+  }
+
+  function stopMarquee(ctx: MotionCtx, m: Element) {
+    const mq = m as Element & { stop?: () => void; start?: () => void };
+    if (stoppedMarquees.has(m) || typeof mq.stop !== "function") return;
+    mq.stop();
+    stoppedMarquees.add(m);
+    ctx.stats.marqueesStopped++;
+    ctx.step.patches.push({
+      kind: "custom",
+      label: "stopped marquee",
+      undo: () => {
+        stoppedMarquees.delete(m);
+        mq.start?.();
+        return null;
+      },
+      intact: () => true,
+    });
+  }
+
+  function handleMedia(ctx: MotionCtx, m: Element) {
+    if (isGenerated(m)) return;
+    const tag = m.tagName.toLowerCase();
+    if (tag === "img") {
+      if (frozenImgs.has(m as HTMLImageElement)) syncFrozen(m as HTMLImageElement, ctx);
+      else freezeImg(ctx, m as HTMLImageElement);
+    } else if (tag === "video") pauseVideo(ctx, m as HTMLVideoElement);
+    else if (tag === "svg") pauseSvg(ctx, m as SVGSVGElement);
+    else if (tag === "marquee") stopMarquee(ctx, m);
+  }
+  function scanMedia(ctx: MotionCtx, el: Element | ShadowRoot) {
+    if (el instanceof Element && el.matches(MEDIA_SEL)) handleMedia(ctx, el);
+    el.querySelectorAll(MEDIA_SEL).forEach((m) => handleMedia(ctx, m));
+  }
+
+  /** What reduce_motion cannot stop: other documents (iframes), script-drawn canvases, CSS background GIFs. */
+  function motionUnsupported(root: Element) {
+    const frames = Array.from(root.querySelectorAll("iframe, frame, object, embed")).filter(isVisible);
+    const canvases = Array.from(root.querySelectorAll("canvas")).filter((c) => !isGenerated(c) && isVisible(c));
+    const bg: Element[] = [];
+    walk(root, (el) => {
+      if (bg.length < 200 && ANIMATED_BG_RE.test(getComputedStyle(el).backgroundImage) && isVisible(el)) bg.push(el);
+    });
+    const host = (f: Element) => {
+      const u = f.getAttribute("src") || f.getAttribute("data") || "";
+      try {
+        return u ? new URL(u, location.href).hostname : "(no src)";
+      } catch {
+        return "(invalid src)";
+      }
+    };
+    return {
+      iframes: { count: frames.length, hosts: Array.from(new Set(frames.map(host))).slice(0, 5) },
+      canvases: { count: canvases.length, examples: canvases.slice(0, 3).map(shortDesc) },
+      backgroundImages: { count: bg.length, examples: bg.slice(0, 3).map(shortDesc) },
+    };
+  }
+
+  /** Deterministic motion counts for verification (scope = root). */
+  function motionCounts(root: Element) {
+    const scope = { root, scoped: root !== document.documentElement };
+    const all = [...document.getAnimations(), ...shadowRootsUnder(root).flatMap((s) => s.getAnimations())];
+    const running = all.filter((an) => {
+      if (an.playState !== "running" || !animInScope(scope, an)) return false;
+      const end = animEnd(an);
+      return !Number.isFinite(end) || end - Number(an.currentTime ?? 0) > 50; // ignore transitions about to end
+    });
+    const imgs = Array.from(root.querySelectorAll("img")).filter((i) => !isGenerated(i));
+    const videos = Array.from(root.querySelectorAll("video"));
+    const svgs = Array.from(root.querySelectorAll("svg")).filter((s) => !(s as SVGSVGElement).ownerSVGElement && s.querySelector(SMIL_SEL)) as SVGSVGElement[];
+    const unfrozen = imgs.filter((i) => !frozenImgs.has(i) && animatedSrc(i) && i.complete && i.naturalWidth > 0 && (i.naturalWidth > 1 || i.naturalHeight > 1) && isVisible(i));
+    let clip: Json = null;
+    if (scope.scoped) {
+      const r = root.getBoundingClientRect();
+      const x = Math.max(0, r.left), y = Math.max(0, r.top);
+      const w = Math.min(innerWidth, r.right) - x, h = Math.min(innerHeight, r.bottom) - y;
+      clip = w > 0 && h > 0 ? { x: Math.floor(x), y: Math.floor(y), width: Math.ceil(w), height: Math.ceil(h) } : null;
+    }
+    return {
+      runningAnimations: running.length,
+      runningSamples: running.slice(0, 5).map(animLabel),
+      playingVideos: videos.filter((v) => !v.paused && !v.ended).length,
+      pausedVideos: videos.filter((v) => v.paused).length,
+      unfrozenAnimatedImages: unfrozen.length,
+      unfrozenSamples: unfrozen.slice(0, 3).map(shortDesc),
+      frozenImages: imgs.filter((i) => frozenImgs.has(i)).length,
+      pendingAnimatedImages: imgs.filter((i) => animatedSrc(i) && !i.complete).length,
+      unpausedSvgs: svgs.filter((s) => typeof s.animationsPaused === "function" && !s.animationsPaused() && isVisible(s)).length,
+      cannotStop: motionUnsupported(root),
+      clip,
+      viewport: { width: innerWidth, height: innerHeight },
+    } as Json;
+  }
+
+  function reduceMotion(root: Element, txId: unknown) {
+    const scoped = root !== document.documentElement;
+    const step = newStep(txId, "reduce_motion");
+    const ctx: MotionCtx = {
+      step, root, scoped, frozen: 0, overCap: 0, paused: [],
+      stats: { animationsPaused: 0, animationsFinished: 0, videosPaused: 0, autoplayRemoved: 0, imagesFrozen: 0, svgsPaused: 0, marqueesStopped: 0 },
+    };
+    const live = () => step.status === "applied";
+    const inScope = (n: Node | null): n is Element => !!n && n.nodeType === 1 && n.isConnected && (!scoped || root.contains(n)) && !isGenerated(n as Element);
+    withMutation(() => {
+      const shadows = shadowRootsUnder(root);
+      // 1. animations running right now (read before our stylesheet pauses the CSS ones)
+      const running = [...document.getAnimations(), ...shadows.flatMap((s) => s.getAnimations())].filter((an) => an.playState === "running" && animInScope(ctx, an));
+      // 2. agent-owned stylesheet: freezes CSS animations (now and later), makes transitions and smooth scrolling instant
+      if (scoped) setAttr(step, root, MOTION_ATTR, step.id);
+      const s = scoped ? `[${MOTION_ATTR}="${step.id}"]` : "";
+      const targets = scoped ? [s, `${s}::before`, `${s}::after`, `${s} *`, `${s} *::before`, `${s} *::after`].join(", ") : "*, *::before, *::after";
+      const st = document.createElement("style");
+      st.setAttribute(GEN_ATTR, "motion");
+      // animation-delay 0: delayed (staggered) entrance animations must start so the animationstart listener can
+      // finish them; otherwise they would stay paused before their first frame (often invisible).
+      st.textContent = `${targets} { animation-play-state: paused !important; animation-delay: 0s !important; transition-duration: 1ms !important; transition-delay: 0s !important; scroll-behavior: auto !important; }`;
+      (document.head || document.documentElement).appendChild(st);
+      step.patches.push({ kind: "insert", node: st });
+      // 3. listeners + observer for content that appears or restarts later (removed on undo)
+      const onPlay = (e: Event) => {
+        const t = e.target as Element | null;
+        if (live() && inScope(t) && t.tagName === "VIDEO") (t as HTMLVideoElement).pause();
+      };
+      const onLoad = (e: Event) => {
+        const t = e.target as Element | null;
+        if (!live() || !inScope(t) || t.tagName !== "IMG") return;
+        const img = t as HTMLImageElement;
+        const fr = frozenImgs.get(img);
+        withMutation(() => {
+          if (fr) {
+            try {
+              drawFrame(fr, img, img.naturalWidth, img.naturalHeight);
+            } catch {
+              /* keep the previous frame */
+            }
+          } else freezeImg(ctx, img);
+        });
+      };
+      const onAnimStart = (e: Event) => {
+        const t = e.target as Element | null;
+        if (!live() || !inScope(t)) return;
+        const name = (e as AnimationEvent).animationName;
+        const pseudo = (e as AnimationEvent).pseudoElement || null;
+        for (const an of t.getAnimations({ subtree: true })) {
+          const ef = an.effect as KeyframeEffect | null;
+          if (animTarget(an) === t && (an as CSSAnimation).animationName === name && (ef?.pseudoElement ?? null) === pseudo) settleAnimation(ctx, an);
+        }
+      };
+      const mo = new MutationObserver((records) => {
+        if (!live()) return;
+        const roots = new Set<Element>();
+        const imgs = new Set<HTMLImageElement>();
+        const pins: { el: Element; old: string | null }[] = [];
+        for (const r of records) {
+          if (r.type === "attributes") {
+            if (!inScope(r.target)) continue;
+            if (r.attributeName === "placeholder") pins.push({ el: r.target as Element, old: r.oldValue });
+            else roots.add(r.target as Element);
+            continue;
+          }
+          r.addedNodes.forEach((n) => {
+            if (inScope(n)) roots.add(n as Element);
+          });
+          r.removedNodes.forEach((n) => {
+            if (n.nodeType !== 1) return;
+            const el = n as Element;
+            if (el.tagName === "CANVAS" && canvasImg.has(el as HTMLCanvasElement)) imgs.add(canvasImg.get(el as HTMLCanvasElement)!);
+            else if (el.tagName === "IMG") imgs.add(el as HTMLImageElement);
+            else el.querySelectorAll("img").forEach((i) => imgs.add(i));
+          });
+        }
+        withMutation(() => {
+          for (const img of imgs) syncFrozen(img, ctx);
+          for (const el of roots) if (el.isConnected) scanMedia(ctx, el);
+          for (const p of pins) pinPlaceholder(p.el, p.old);
+        });
+        mo.takeRecords(); // our own freezing
+      });
+      // Rotating / typewriter placeholders (a JS text ticker in search boxes): keep the text shown when the step
+      // was applied; undo shows the page's latest value.
+      const pinned = new Map<Element, { value: string | null; latest: string | null }>();
+      const pinPlaceholder = (el: Element, old: string | null) => {
+        let pin = pinned.get(el);
+        if (!pin) {
+          if (pinned.size >= 50) return;
+          pin = { value: old, latest: old };
+          pinned.set(el, pin);
+          step.patches.push({
+            kind: "custom",
+            label: "pinned placeholder",
+            undo: () => {
+              const p = pinned.get(el)!;
+              if (p.latest === null) el.removeAttribute("placeholder");
+              else el.setAttribute("placeholder", p.latest);
+              return null;
+            },
+            intact: () => true,
+          });
+        }
+        const now = el.getAttribute("placeholder");
+        if (agentPlaceholders.has(el) && agentPlaceholders.get(el) === now) pin.value = now; // an agent edit, not page motion
+        if (now === pin.value) return;
+        pin.latest = now;
+        if (pin.value === null) el.removeAttribute("placeholder");
+        else el.setAttribute("placeholder", pin.value);
+      };
+      document.addEventListener("play", onPlay, true);
+      document.addEventListener("load", onLoad, true);
+      document.addEventListener("animationstart", onAnimStart, true);
+      mo.observe(root, { subtree: true, childList: true, attributes: true, attributeOldValue: true, attributeFilter: ["src", "srcset", "class", "style", "hidden", "autoplay", "placeholder"] });
+      step.patches.push({
+        kind: "custom",
+        label: "motion watcher",
+        undo: () => {
+          mo.disconnect();
+          document.removeEventListener("play", onPlay, true);
+          document.removeEventListener("load", onLoad, true);
+          document.removeEventListener("animationstart", onAnimStart, true);
+          return null;
+        },
+        intact: () => st.isConnected,
+      });
+      step.patches.push({
+        kind: "custom",
+        label: "paused animations",
+        undo: () => {
+          for (const an of ctx.paused) if (an.playState === "paused") an.play();
+          return null;
+        },
+        intact: () => ctx.paused.every((an) => an.playState !== "running"),
+      });
+      // 4. settle what was running (CSS ones are now paused by the stylesheet; flush style first)
+      document.getAnimations();
+      for (const an of running) settleAnimation(ctx, an);
+      // 5. media in the document and in open shadow roots
+      scanMedia(ctx, root);
+      for (const sr of shadows) scanMedia(ctx, sr);
+    });
+    commit(step);
+    const imgs = Array.from(root.querySelectorAll("img"));
+    return {
+      stepId: step.id,
+      scope: scoped ? "element" : "page",
+      stopped: ctx.stats,
+      pendingImages: imgs.filter((i) => !frozenImgs.has(i) && animatedSrc(i) && !i.complete).length,
+      overCap: ctx.overCap,
+      cannotStop: motionUnsupported(root),
+      watching: "content added later is frozen too while this change is applied; undo restores everything",
+    } as Json;
+  }
 
   // ---------- tools ----------
   const tools: Record<string, (a: Record<string, any>) => Json> = {
@@ -1147,6 +1674,8 @@ function install(key: string): boolean {
       return { stepId: step.id, rules: st.sheet ? st.sheet.cssRules.length : null };
     },
 
+    reduce_motion: (a) => reduceMotion(a.ref ? resolve(a.ref) : document.documentElement, a.txId),
+
     read_text: (a) => {
       const el = a.ref ? resolve(a.ref) : document.body;
       const raw = typeof (el as HTMLElement).innerText === "string" ? (el as HTMLElement).innerText : el.textContent || "";
@@ -1213,6 +1742,18 @@ function install(key: string): boolean {
             const main = mainContent();
             const navs = Array.from(document.querySelectorAll("nav, [role=navigation]"));
             out.push({ ok: true, mainVisible: main ? isVisible(main) : null, mainFp: main ? fingerprint(main) : null, navVisible: navs.map(isVisible), h1Visible: Array.from(document.querySelectorAll("h1")).map(isVisible), externalMutations, generation });
+          } else if (q.type === "motion") {
+            out.push({ ok: true, ...(motionCounts(q.ref ? resolve(q.ref) : document.documentElement) as Record<string, Json>) });
+          } else if (q.type === "at_point") {
+            // what is drawn at a viewport point (used to name regions that still change between screenshots)
+            const el = document.elementFromPoint(Number(q.x) || 0, Number(q.y) || 0);
+            if (!el) out.push({ ok: false, error: "nothing_there" });
+            else {
+              const img = el.tagName === "CANVAS" ? canvasImg.get(el as HTMLCanvasElement) : undefined;
+              const target = img ?? el;
+              const box = target.closest("iframe, canvas, video, img, svg, picture") ?? target;
+              out.push({ ok: true, frozenImageFrame: !!img, ref: refFor(box), tag: box.tagName.toLowerCase(), desc: shortDesc(box), text: visibleText(box, 60) });
+            }
           } else out.push({ ok: false, error: "unknown query" });
         } catch (e) {
           out.push({ ok: false, error: (e as ToolError).code || "error", message: String((e as Error).message).slice(0, 200) });
@@ -1234,6 +1775,15 @@ function install(key: string): boolean {
           if (p.kind === "attr" && !p.el.isConnected && !detachedByUs(p.el)) return { stepId: id, intact: false, reason: "element replaced by the page" };
           if (p.kind === "text" && !detachedByUs(p.node) && (!p.node.isConnected || p.node.nodeValue !== p.next)) return { stepId: id, intact: false, reason: "edited text replaced by the page" };
           if (p.kind === "children" && !p.el.isConnected && !detachedByUs(p.el)) return { stepId: id, intact: false, reason: "edited element replaced by the page" };
+          if (p.kind === "custom") {
+            let ok = false;
+            try {
+              ok = p.intact();
+            } catch {
+              ok = false;
+            }
+            if (!ok) return { stepId: id, intact: false, reason: `${p.label} no longer in effect (changed by the page)` };
+          }
           if (p.kind === "order") {
             const cur = Array.from(p.parent.childNodes);
             if (!p.parent.isConnected || cur.length !== p.next.length || cur.some((n, i) => n !== p.next[i])) return { stepId: id, intact: false, reason: "list re-rendered by the page" };
