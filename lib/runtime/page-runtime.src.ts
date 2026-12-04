@@ -114,9 +114,14 @@ function install(key: string): boolean {
   function fingerprint(el: Element): string {
     const links = Array.from(el.querySelectorAll("a[href]"))
       .filter((a) => !isGenerated(a))
-      .map((a) => a.getAttribute("href"))
+      .map((a) => a.getAttribute("href") ?? "")
+      .sort()
       .join("|");
-    return fnv(sourceText(el) + "#" + links);
+    // Order-insensitive: a verified reorder (by this or an earlier run) moves text
+    // without changing it, and must not make later edits fail "source unchanged".
+    // Reorders are checked separately by the permutation assertion.
+    const words = sourceText(el).split(" ").sort().join(" ");
+    return fnv(words + "#" + links);
   }
   function isVisible(el: Element): boolean {
     if (!el.isConnected) return false;
