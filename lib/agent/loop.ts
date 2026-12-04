@@ -5,7 +5,7 @@ import { SYSTEM_PROMPT, userMessage } from "./prompt";
 import { ProviderError, type Message, type ModelProvider, type ToolSpec } from "./provider";
 import { TOOL_SCHEMAS, TOOL_DESCRIPTIONS, TOOL_NAMES, type ToolName } from "../tools/schemas";
 import { ToolExecutor, newRunState, isMutating, type RunState, type StepRecord, type VerificationRecord } from "../tools/executor";
-import { callRuntime } from "../runtime/bridge";
+import { callRuntime, evaluateWithTimeout } from "../runtime/bridge";
 import { settlePage } from "../browser/settle";
 
 export type RunStatus = "verified" | "applied" | "no_change" | "needs_clarification" | "refused" | "failed" | "partial";
@@ -87,6 +87,26 @@ function summarizeResult(name: string, r: { ok: boolean; data?: any; error?: any
     default:
       return d.summary ?? (typeof d === "object" ? Object.keys(d).slice(0, 6).join(", ") : String(d));
   }
+}
+
+const ABORTED = Symbol("aborted");
+/** Resolves with p, or with ABORTED as soon as the signal fires (p keeps running in the background). */
+function untilAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T | typeof ABORTED> {
+  if (signal.aborted) return Promise.resolve(ABORTED);
+  return new Promise((resolve) => {
+    const onAbort = () => resolve(ABORTED);
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then(
+      (v) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve({ ok: false, error: { code: "tool_exception", message: String((e as Error)?.message ?? e).split("\n")[0]!.slice(0, 300) } } as T);
+      },
+    );
+  });
 }
 
 export async function runAgent(opts: {
@@ -218,7 +238,18 @@ export async function runAgent(opts: {
       const started = Date.now();
       emit({ type: "tool_started", at: started, name: tc.name, args: sanitizeArgsForTrace(tc.args) });
       const vBefore = state.verifications.length;
-      const r = tc.argsError ? { ok: false, error: { code: "invalid_args", message: tc.argsError } } : await exec.execute(tc.name, tc.args);
+      // A tool must not hold the run past its time limit (e.g. a page that stopped answering).
+      const r = tc.argsError ? { ok: false, error: { code: "invalid_args", message: tc.argsError } } : await untilAborted(exec.execute(tc.name, tc.args), signal);
+      if (r === ABORTED) {
+        const ms = Date.now() - started;
+        timing.toolMs += ms;
+        toolCalls.push({ name: tc.name, ok: false, ms, error: "aborted" });
+        emit({ type: "tool_result", at: Date.now(), name: tc.name, ok: false, ms, summary: "stopped: run time limit reached while the tool was running", mutating: isMutating(tc.name) });
+        stopReason = timeout.aborted ? `time limit (${limits.runTimeoutMs} ms) reached during ${tc.name}` : "cancelled";
+        // If the page stopped answering, this stops its running script so the session stays usable.
+        await evaluateWithTimeout(opts.page, "1", 2_000).catch(() => {});
+        break outer;
+      }
       const ms = Date.now() - started;
       timing.toolMs += ms;
       toolCalls.push({ name: tc.name, ok: r.ok, ms, ...(r.ok ? {} : { error: r.error?.code }) });

@@ -7,7 +7,7 @@ import { getStore } from "../store";
 import { getBrowserAdapter } from "../browser";
 import { BrowserGoneError } from "../browser/adapter";
 import { checkUrlSyntax, hostResolvesPublic, redactUrl, normalizeUrlInput } from "../security/urls";
-import { callRuntime } from "../runtime/bridge";
+import { callRuntime, evaluateWithTimeout } from "../runtime/bridge";
 import { runAgent, type RunEvent, type RunSummary } from "../agent/loop";
 import { getProvider } from "../agent/providers";
 import { newRunState } from "../tools/executor";
@@ -217,7 +217,7 @@ export async function syncDocument(s: SessionRecord, page: Page): Promise<{ chan
   let runtimePresent = true;
   if (hadEdits) {
     try {
-      runtimePresent = (await page.evaluate(`typeof window[${JSON.stringify(s.runtimeKey)}] !== "undefined"`)) === true;
+      runtimePresent = (await evaluateWithTimeout(page, `typeof window[${JSON.stringify(s.runtimeKey)}] !== "undefined"`, 5_000)) === true;
     } catch {
       return { changed: false }; // mid-navigation: decide on the next check
     }

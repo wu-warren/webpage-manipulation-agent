@@ -3,7 +3,7 @@
 import { settlePage } from "../browser/settle";
 import type { Page } from "playwright-core";
 import { randomBytes } from "node:crypto";
-import { callRuntime } from "../runtime/bridge";
+import { callRuntime, evaluateWithTimeout } from "../runtime/bridge";
 import { TOOL_SCHEMAS, MUTATING, UNJOURNALED, type ToolName, type AssertionT, type WhereT } from "./schemas";
 import { checkUrlSyntax, normalizeUrlInput } from "../security/urls";
 import { calculateUnitPrices, parsePrice, parseQuantity, type TargetUnit } from "./units";
@@ -438,10 +438,8 @@ export class ToolExecutor {
         const src = `(async () => { ${a.code}\n})()`;
         let value: unknown;
         try {
-          value = await Promise.race([
-            page.evaluate(`(async () => { try { const __v = await ${src}; return JSON.stringify(__v === undefined ? null : __v); } catch (e) { return JSON.stringify({ __error: String(e && e.stack || e).slice(0, 800) }); } })()`),
-            new Promise((_, rej) => setTimeout(() => rej(new Error("script timed out after 20s")), 20_000)),
-          ]);
+          // On timeout the script is terminated in the page, so an endless loop cannot freeze later calls.
+          value = await evaluateWithTimeout(page, `(async () => { try { const __v = await ${src}; return JSON.stringify(__v === undefined ? null : __v); } catch (e) { return JSON.stringify({ __error: String(e && e.stack || e).slice(0, 800) }); } })()`);
         } catch (e) {
           return err("script_error", String((e as Error).message).split("\n")[0]!.slice(0, 500));
         }
@@ -494,9 +492,9 @@ export class ToolExecutor {
           if (!t.ok) return t;
           await this.page.locator(t.data.selector).first().scrollIntoViewIfNeeded({ timeout: 5_000 }).catch(() => {});
           await this.rt("clear_target", { token: t.data.token });
-        } else await this.page.evaluate(`window.scrollTo({ left: 0, top: ${Number(a.y) || 0}, behavior: "instant" })`);
+        } else await evaluateWithTimeout(this.page, `window.scrollTo({ left: 0, top: ${Number(a.y) || 0}, behavior: "instant" })`);
         await this.page.waitForTimeout(300);
-        return { ok: true, data: { summary: "scrolled", scrollY: await this.page.evaluate("Math.round(window.scrollY)") } };
+        return { ok: true, data: { summary: "scrolled", scrollY: await evaluateWithTimeout(this.page, "Math.round(window.scrollY)") } };
       }
 
       case "navigate":

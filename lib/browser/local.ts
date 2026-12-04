@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import type { BrowserAdapter, LiveListener, OpenResult } from "./adapter";
 import { BrowserGoneError } from "./adapter";
 import { installGuard, type GuardStats } from "./guard";
+import { prepareInterrupt } from "../runtime/bridge";
 
 export class CapacityError extends Error {
   name = "CapacityError";
@@ -89,6 +90,7 @@ export class LocalAdapter implements BrowserAdapter {
       await context.close();
       throw new Error(`Page failed to load: ${(e as Error).message.split("\n")[0]}`);
     }
+    await prepareInterrupt(page); // lets a frozen page be stopped later (lib/runtime/bridge.ts)
     const handle = randomUUID();
     state.entries.set(handle, { context, page, stats, busy: Promise.resolve(), lastUsed: Date.now() });
     const title = await page.title();
