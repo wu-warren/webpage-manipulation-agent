@@ -297,6 +297,7 @@ Click a demo page card (or paste an address and press **Open**), then **Run**.
 | `npm run eval -- --mock --set heldout` | Held-out eval with the MOCK planner (pipeline evidence only) |
 | `npm run eval -- --set all` | Held-out + blind eval with the configured Parley model (real end-to-end evidence) |
 | `npm run eval -- --case H03-rank-oz` | Run a single case |
+| `npm run update-fx` | Refreshes `lib/tools/fx-rates.ts` (exchange rates for `convert_units`) from the ECB daily euro reference rates XML. Commit the result; its date appears on every currency label. |
 
 Live Parley check (after filling `.env`): `npx tsx scripts/parley-smoke.ts`. It tests auth, a completion, a tool call and tool-result continuation. Add `--probe` to also try the other wire format and tool mode.
 
@@ -443,6 +444,7 @@ All routes check ownership via the signed cookie (404 for missing or foreign ses
 | `reorder_group` | Complete permutation of the same parent's items only; moves the original nodes (listeners kept) |
 | `filter_group` | Reversible hide of non-matching items; unknown values never match numeric filters |
 | `render_table` | Built from a dataset with `textContent` and validated http(s) links. Optional sort, filter and unit-price column. `hideOriginal` is optional. |
+| `convert_units` | Prices to `targetCurrency` and/or measurements to `system` (`imperial` = US customary, or `metric`): length, weight, volume, °C/°F, `80x28x202 cm` sizes, ranges. Code finds and parses the values (locale separators; ambiguous `kr`/`$`/`¥` resolved from `sourceCurrency` or the page's lang/domain/path, otherwise refused) and converts with exact unit factors and the bundled, dated ECB rates (`lib/tools/fx-rates.ts`); the model never supplies a rate. Adds one marked "≈ …" label per value element, originals untouched. Verified by re-reading and recomputing every value; undoable. |
 | `verify` | Model-requested independent assertions (see above) |
 | `undo_last_step` | Reverts the latest step of this run (repair) |
 | `finish` | `done`, `needs_clarification` (one question) or `cannot_do` |
