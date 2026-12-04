@@ -724,7 +724,8 @@ function install(key: string): boolean {
       h1: boxOf(pageH1()),
       main: boxOf(mainContent()),
       parent: boxOf(parent),
-      siblings: Array.from(parent.children).filter((c) => !isGenerated(c) && isVisible(c)).slice(0, 30).map((c) => Math.round(c.getBoundingClientRect().width)),
+      // CSS visibility, not size: a neighbour squeezed to 0px must stay in the list (as 0) to be compared
+      siblings: Array.from(parent.children).filter((c) => !isGenerated(c) && cssVisible(c)).slice(0, 30).map((c) => Math.round(c.getBoundingClientRect().width)),
       block: block && isVisible(block) ? boxOf(block) : null,
       scrollW: document.documentElement.scrollWidth,
       clientW: document.documentElement.clientWidth,
