@@ -298,6 +298,7 @@ Click a demo page card (or paste an address and press **Open**), then **Run**.
 | `npm run eval -- --set all` | Held-out + blind eval with the configured Parley model (real end-to-end evidence) |
 | `npm run eval -- --case H03-rank-oz` | Run a single case |
 | `npx tsx evals/bench-load.ts --repeat 2 --label x` | Page-open timing on 8 real sites (needs network); eval output also reports model vs tool time |
+| `npx tsx evals/bench-multipart.ts --repeat 3 --label x` | Rounds, tool calls and time for 3 multi-part requests on fixtures (configured Parley model) |
 
 Live Parley check (after filling `.env`): `npx tsx scripts/parley-smoke.ts`. It tests auth, a completion, a tool call and tool-result continuation. Add `--probe` to also try the other wire format and tool mode.
 

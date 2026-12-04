@@ -91,6 +91,7 @@ async function main() {
     medianLatencyMs: med(results.map((r) => r.latencyMs)),
     totalLatencyMs: sum(results.map((r) => r.latencyMs)),
     medianRounds: med(results.map((r) => r.rounds)),
+    toolCallsPerRound: sum(results.map((r) => r.toolCalls)) / Math.max(1, sum(results.map((r) => r.rounds))),
     medianModelMsPerRound: med(timed.flatMap((r) => r.timing.roundModelMs)),
     modelShare: sum(timed.map((r) => r.timing.modelMs)) / Math.max(1, sum(timed.map((r) => r.latencyMs))),
     toolShare: sum(timed.map((r) => r.timing.toolMs)) / Math.max(1, sum(timed.map((r) => r.latencyMs))),
@@ -106,7 +107,7 @@ async function main() {
   mkdirSync(dir, { recursive: true });
   const name = `${out.generatedAt.replace(/[:.]/g, "-")}-${provider.isMock ? "mock" : "parley"}${label ? "-" + label : ""}.json`;
   writeFileSync(path.join(dir, name), JSON.stringify(out, null, 2));
-  console.log(`\nspeed: median ${speed.medianLatencyMs} ms/task, median ${speed.medianRounds} rounds, median ${speed.medianModelMsPerRound} ms per model call; model ${(speed.modelShare * 100).toFixed(0)}% / tools ${(speed.toolShare * 100).toFixed(0)}% of run time; ${speed.totalReasoningTokens} reasoning of ${speed.totalOutputTokens} output tokens`);
+  console.log(`\nspeed: median ${speed.medianLatencyMs} ms/task, median ${speed.medianRounds} rounds, ${speed.toolCallsPerRound.toFixed(2)} tool calls per round, median ${speed.medianModelMsPerRound} ms per model call; model ${(speed.modelShare * 100).toFixed(0)}% / tools ${(speed.toolShare * 100).toFixed(0)}% of run time; ${speed.totalReasoningTokens} reasoning of ${speed.totalOutputTokens} output tokens`);
   console.log(`${passed}/${results.length} passed (${provider.id}${provider.isMock ? ", MOCK" : ""}) -> evals/results/${name}`);
   process.exit(0);
 }
