@@ -27,11 +27,11 @@ describe("URL policy (only private-network hosts are blocked)", () => {
   });
   it("address bar: search text goes to the search engine, hosts get https://", async () => {
     const { normalizeUrlInput } = await import("@/lib/security/urls");
-    expect(normalizeUrlInput("alan turing")).toBe("https://en.wikipedia.org/w/index.php?fulltext=1&search=alan%20turing");
-    expect(normalizeUrlInput("enigma")).toBe("https://en.wikipedia.org/w/index.php?fulltext=1&search=enigma");
-    expect(normalizeUrlInput("what is 2+2?")).toBe("https://en.wikipedia.org/w/index.php?fulltext=1&search=what%20is%202%2B2%3F")
-    process.env.SEARCH_URL = "https://www.google.com/search?q=";
+    expect(normalizeUrlInput("alan turing")).toBe("https://www.google.com/search?q=alan%20turing");
     expect(normalizeUrlInput("enigma")).toBe("https://www.google.com/search?q=enigma");
+    expect(normalizeUrlInput("what is 2+2?")).toBe("https://www.google.com/search?q=what%20is%202%2B2%3F")
+    process.env.SEARCH_URL = "https://en.wikipedia.org/w/index.php?search=";
+    expect(normalizeUrlInput("enigma")).toBe("https://en.wikipedia.org/w/index.php?search=enigma");
     delete process.env.SEARCH_URL;;
     expect(normalizeUrlInput("en.wikipedia.org/wiki/Enigma")).toBe("https://en.wikipedia.org/wiki/Enigma");
     expect(normalizeUrlInput("example.com:8080/x")).toBe("https://example.com:8080/x");

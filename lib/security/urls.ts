@@ -35,13 +35,13 @@ export function isPrivateIP(ip: string): boolean {
 }
 
 /**
- * Search engine for non-URL address-bar text. Default: Wikipedia search. Observed 2026-12-04 with the
- * headless browser: Google, DuckDuckGo, Brave, Startpage, Mojeek and Ecosia return CAPTCHA/403/challenge
- * pages and Bing keeps its results visibility:hidden. Override with SEARCH_URL (query appended, URL-encoded).
+ * Search engine for non-URL address-bar text. Default: Google. Google usually shows its CAPTCHA ("unusual
+ * traffic") page to the headless browser first; the user solves it through the forwarded clicks/typing.
+ * Override with SEARCH_URL (query appended, URL-encoded); e.g. Wikipedia search needs no CAPTCHA.
  */
 export function searchUrlPrefix(): string {
   const v = process.env.SEARCH_URL;
-  return v && /^https:\/\/[^\s]+$/.test(v) ? v : "https://en.wikipedia.org/w/index.php?fulltext=1&search=";
+  return v && /^https:\/\/[^\s]+$/.test(v) ? v : "https://www.google.com/search?q=";
 }
 
 /** True when address-bar text is a search query rather than a URL (like Chrome's omnibox). */
