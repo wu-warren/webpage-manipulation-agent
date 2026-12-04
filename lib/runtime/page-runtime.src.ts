@@ -704,6 +704,80 @@ function install(key: string): boolean {
   const COMPUTED_ALLOW = ["display", "visibility", "position", "color", "background-color", "font-size", "font-family", "font-weight", "line-height", "max-width", "margin", "padding", "text-align", "opacity", "z-index"];
 
   // ---------- tools ----------
+  // ---------- ad / popup blocking ----------
+  const AD_SELECTORS = [
+    "ins.adsbygoogle", "[id^='google_ads']", "[id^='div-gpt-ad']", "[data-google-query-id]", "[data-ad-slot]", "[data-ad-unit]",
+    "[data-ad]", "[data-advertisement]", "[aria-label='Advertisement' i]", "[aria-label='Ad' i]",
+    "iframe[src*='doubleclick']", "iframe[src*='googlesyndication']", "iframe[id^='google_ads']", "iframe[src*='amazon-adsystem']",
+    "iframe[src*='adnxs']", "iframe[src*='taboola']", "iframe[src*='outbrain']",
+    "[id*='taboola' i]", "[class*='taboola' i]", "[id*='outbrain' i]", "[class*='outbrain' i]", ".OUTBRAIN",
+    "[class~='ad']", "[class~='ads']", "[class~='advert']", "[class~='advertisement']", "[class~='ad-slot']", "[class~='ad-unit']",
+    "[class*='ad-container' i]", "[class*='ad-wrapper' i]", "[class*='adslot' i]", "[class*='ad_slot' i]", "[class*='adunit' i]",
+    "[id*='ad-slot' i]", "[id*='ad-container' i]", "[id*='adslot' i]", "[class*='sponsored-content' i]", "[class*='dfp-' i]",
+  ];
+  const AD_SIZES: [number, number][] = [[300, 250], [728, 90], [320, 50], [320, 100], [160, 600], [300, 600], [970, 250], [970, 90], [336, 280], [468, 60], [250, 250]];
+  const BLOCK_ATTR = "data-wma-blocked";
+  let adObserver: MutationObserver | null = null;
+
+  function looksLikeAdFrame(el: Element): boolean {
+    if (el.tagName !== "IFRAME") return false;
+    const r = el.getBoundingClientRect();
+    return AD_SIZES.some(([w, h]) => Math.abs(r.width - w) <= 6 && Math.abs(r.height - h) <= 6);
+  }
+  function hasCloseControl(el: Element): boolean {
+    return !!Array.from(el.querySelectorAll("button, [role=button], a, span, div")).slice(0, 200).find((c) => {
+      const label = `${c.getAttribute("aria-label") || ""} ${c.getAttribute("title") || ""} ${tokens(c).join(" ")}`.toLowerCase();
+      const text = (c.textContent || "").trim();
+      return /close|dismiss|no thanks|not now/.test(label) || /^(×|✕|✖|x|X|close|no thanks)$/i.test(text);
+    });
+  }
+  function isChrome(el: Element): boolean {
+    // site header / navigation: never block
+    return !!(el.matches("header, nav, [role=banner], [role=navigation]") || el.querySelector("nav, [role=navigation]"));
+  }
+  /** Why an element should be blocked as a popup/overlay/ad, or null. */
+  function popupReason(el: Element): string | null {
+    if (el === document.body || el === document.documentElement || isGenerated(el) || el.hasAttribute(BLOCK_ATTR)) return null;
+    if (!isVisible(el)) return null;
+    const prot = protection(el);
+    if (prot && prot.level === "hard") return null;
+    if (looksLikeAdFrame(el)) return "ad-sized iframe";
+    const cs = getComputedStyle(el);
+    const dialog = el.matches("dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]");
+    const fixed = cs.position === "fixed";
+    if (!fixed && !dialog) return null;
+    if (isChrome(el)) return null;
+    const r = el.getBoundingClientRect();
+    const area = (Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0)) * Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0))) / (innerWidth * innerHeight);
+    const tk = tokens(el);
+    const named = tk.some((t) => DISTRACTION_TOKENS.has(t));
+    if (dialog) return "dialog";
+    if (area >= 0.6 && sourceText(el).length < 40) return "backdrop";
+    if (area >= 0.15) return "overlay";
+    if (named) return "fixed:" + tk.filter((t) => DISTRACTION_TOKENS.has(t)).slice(0, 2).join(",");
+    if (hasCloseControl(el) || el.querySelector("iframe")) return "fixed popup";
+    return null;
+  }
+  function sweepPopups(onHit: (el: Element, why: string) => void, limit = 200): number {
+    let n = 0;
+    let visited = 0;
+    const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+    let node: Node | null = tw.nextNode();
+    while (node && n < limit && ++visited <= MAX_WALK) {
+      const el = node as Element;
+      const why = isGenerated(el) ? null : popupReason(el);
+      if (why) {
+        onHit(el, why);
+        n++;
+        // skip this subtree: next sibling, or the nearest ancestor's next sibling
+        let next: Node | null = tw.nextSibling();
+        while (!next && tw.parentNode()) next = tw.nextSibling();
+        node = next;
+      } else node = tw.nextNode();
+    }
+    return n;
+  }
+
   const tools: Record<string, (a: Record<string, any>) => Json> = {
     ping: () => ({ generation, url: location.origin + location.pathname, externalMutations }),
 
@@ -1132,6 +1206,62 @@ function install(key: string): boolean {
       });
       commit(step);
       return { stepId: step.id, set: Object.keys(attrs).length };
+    },
+
+    block_ads: (a) => {
+      const step = newStep(a.txId, "block_ads");
+      const blocked: Json[] = [];
+      withMutation(() => {
+        const st = document.createElement("style");
+        st.setAttribute(GEN_ATTR, "adblock");
+        st.textContent =
+          `${AD_SELECTORS.join(",\n")} { display: none !important; }\n` +
+          `[${BLOCK_ATTR}] { display: none !important; }\n` +
+          // popups often lock scrolling and blur the page behind them
+          `html, body { overflow: auto !important; overflow-y: auto !important; }\n` +
+          `body > *:not([${BLOCK_ATTR}]) { filter: none !important; }\n`;
+        (document.head || document.documentElement).appendChild(st);
+        step.patches.push({ kind: "insert", node: st });
+        sweepPopups((el, why) => {
+          if (blocked.length < 40) blocked.push({ ...describe(el, 80), why });
+          setAttr(step, el, BLOCK_ATTR, "1");
+        });
+        // keep blocking popups that appear later (timers, scroll triggers). Late hits use the same
+        // attribute but are not journaled individually: undoing this step removes the stylesheet,
+        // which un-hides them, and the observer stops once the stylesheet is gone.
+        if (a.watch !== false) {
+          adObserver?.disconnect();
+          let pending = false;
+          adObserver = new MutationObserver(() => {
+            if (!st.isConnected) {
+              adObserver?.disconnect();
+              adObserver = null;
+              return;
+            }
+            if (pending) return;
+            pending = true;
+            setTimeout(() => {
+              pending = false;
+              if (!st.isConnected) return;
+              withMutation(() => sweepPopups((el) => el.setAttribute(BLOCK_ATTR, "late")));
+            }, 250);
+          });
+          adObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "open"] });
+        }
+      });
+      commit(step);
+      const adSlots = AD_SELECTORS.reduce((n, sel) => {
+        try {
+          return n + document.querySelectorAll(sel).length;
+        } catch {
+          return n;
+        }
+      }, 0);
+      const stillVisible = blocked.filter((b) => {
+        const el = refs.get(String((b as any).ref));
+        return el ? isVisible(el) : false;
+      }).length;
+      return { stepId: step.id, popupsBlocked: step.patches.length - 1, adSlotsHidden: adSlots, watching: a.watch !== false, stillVisible, blocked };
     },
 
     add_css: (a) => {

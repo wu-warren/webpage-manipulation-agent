@@ -80,6 +80,7 @@ export const TOOL_SCHEMAS = {
       maxReplacements: z.number().int().min(1).max(5000).optional().describe("default 500"),
     })
     .strict(),
+  block_ads: z.object({ watch: z.boolean().optional().describe("keep blocking popups that appear later (default true)") }).strict(),
   convert_recipe_units: z
     .object({
       lines: z.array(z.string().min(1).max(300)).min(1).max(80).describe("ingredient and instruction lines copied EXACTLY as shown on the page (from read_text)"),
@@ -149,7 +150,7 @@ export type ToolName = keyof typeof TOOL_SCHEMAS;
 export const TOOL_NAMES = Object.keys(TOOL_SCHEMAS) as ToolName[];
 export const MUTATING: ReadonlySet<ToolName> = new Set([
   "compare_unit_prices", "hide_elements", "set_styles", "add_labels", "reorder_group", "filter_group", "render_table",
-  "replace_text", "convert_recipe_units", "set_text", "set_html", "insert_html", "remove_elements", "set_attributes", "add_css", "run_script",
+  "replace_text", "convert_recipe_units", "block_ads", "set_text", "set_html", "insert_html", "remove_elements", "set_attributes", "add_css", "run_script",
   "click", "type_text", "press_key", "navigate", "go_back", "go_forward", "reload",
 ]);
 /** Tools whose effects the undo journal cannot reverse. */
@@ -167,6 +168,7 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   hide_elements: "Hide elements with display:none (reversible).",
   set_styles: "Set any inline CSS properties on elements (kebab-case names, any valid values). Reversible.",
   add_labels: "Add visible agent-marked badge labels to elements. Use {calcId} for computed unit prices.",
+  block_ads: "Remove ads and popups in one call: hides known ad-network slots (Google/DFP, Taboola, Outbrain...), ad-sized iframes, modal dialogs, newsletter/cookie/signup popups with close buttons, full-screen overlays and backdrops; re-enables page scrolling; and keeps blocking popups that appear later. Never hides main content, header or navigation. Reversible with one undo. ALWAYS use this for requests to remove ads, popups, banners or overlays.",
   convert_recipe_units: "Convert recipe measurements deterministically (and optionally scale). Knows ingredient densities: dry ingredients (flour, sugar, baking soda, salt, butter...) become grams in metric and cups/spoons in US; liquids become ml or cups; oven temperatures become °C/°F. Keeps the original measure in parentheses. Pass the lines exactly as on the page; it edits them in place (reversible) and reports each conversion. ALWAYS use this for recipe unit conversion or scaling instead of computing numbers yourself.",
   replace_text: "Edit existing page text in place: find text (literal, or regex=true) and replace it, across the whole page or within ref. Works across inline tags (links, bold). Use this for rewording, translating, correcting or changing any text, numbers or prices. Reversible.",
   set_text: "Replace ALL content of an element with plain text (drops its child elements). Reversible.",

@@ -373,6 +373,12 @@ export class ToolExecutor {
         return this.autoVerify(name, r.data.stepId, `replaced ${r.data.replaced} occurrence(s)`, checks, { replaced: r.data.replaced, truncatedAtMax: r.data.truncatedAtMax, samples: r.data.samples });
       }
 
+      case "block_ads": {
+        const r = await this.rt<{ stepId: string; popupsBlocked: number; adSlotsHidden: number; watching: boolean; stillVisible: number; blocked: unknown[] }>("block_ads", { watch: a.watch, txId: tx });
+        if (!r.ok) return r;
+        return this.autoVerify(name, r.data.stepId, `blocked ${r.data.popupsBlocked} popup(s)/overlay(s), hid ${r.data.adSlotsHidden} ad slot(s)${r.data.watching ? ", watching for new popups" : ""}`, [{ type: "protected_visible" }], { popupsBlocked: r.data.popupsBlocked, adSlotsHidden: r.data.adSlotsHidden, stillVisible: r.data.stillVisible, blocked: r.data.blocked });
+      }
+
       case "convert_recipe_units": {
         const results = convertRecipeLines(a.lines, a.to, a.scale ?? 1);
         const applied: { from: string; to: string; why: string }[] = [];
