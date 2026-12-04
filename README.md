@@ -323,7 +323,7 @@ Dev helpers: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices p
 |---|---|---|
 | `APP_MODE` | yes | `local`: your machine; mock planner allowed. `server`: one always-on public container with in-process Chromium and in-memory store; signing secret required; mock refused; Secure cookies. `production`: serverless or multi-instance; Browserbase + Upstash required, fails closed without them. |
 | `PUBLIC_ORIGIN` | server/production | Public origin, e.g. `https://<user>-<space>.hf.space`. POST/DELETE requests must carry exactly this `Origin` (CSRF protection behind proxies). |
-| `MAX_BROWSER_SESSIONS` | no | Concurrent isolated browser contexts = concurrent users in local/server mode (default 50 in server mode, 100 local; max 1000). Each context costs roughly 100–300 MB of RAM, so size the container accordingly. Idle contexts are closed after TTL + 60 s. |
+| `MAX_BROWSER_SESSIONS` | no | Concurrent isolated browser contexts = concurrent users in local/server mode (default 10; settable up to 1000). Each context costs roughly 100–300 MB of RAM, so size the container accordingly. Idle contexts are closed after TTL + 60 s. |
 | `CHROMIUM_NO_SANDBOX` | no | `1` only in containers that can't run Chromium's sandbox (the Dockerfile sets it) |
 | `WMA_DISABLED` | no | `1` = global kill switch (503 on session/run) |
 | `PARLEY_API_KEY` | for real runs | MIT Parley key (from https://parley.mit.edu, "Parley API") |

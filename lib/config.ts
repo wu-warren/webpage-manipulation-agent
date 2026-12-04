@@ -59,7 +59,7 @@ export function getConfig(): AppConfig {
     mode,
     public: mode !== "local",
     publicOrigin,
-    maxBrowserSessions: int("MAX_BROWSER_SESSIONS", mode === "local" ? 100 : 50, 1, 1000),
+    maxBrowserSessions: int("MAX_BROWSER_SESSIONS", 10, 1, 1000),
     disabled: process.env.WMA_DISABLED === "1" || process.env.WMA_DISABLED === "true",
     limits: {
       maxRounds: int("AGENT_MAX_ROUNDS", 25, 1, 60),
