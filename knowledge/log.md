@@ -1,6 +1,8 @@
 # Change history
 
 ## 2026-12-04
+* **Eval**: post-fix rerun on `eval-fixes` (`37b5c46`), `parley:gpt-5.6-luna`: **20/20** (H 12/12, B 8/8; B no longer blind). 30,367 + 4,982 tokens, 210 s. H07, B07, H08 now `verified`; B02/B03 pass with the corrected check. Generalization not measured (these cases informed the fixes).
+* **Deploy**: `eval-fixes` merged into `main` (`c347889`) together with `d0feb69`/`ae995f9`/`f2f0620`; Actions run 47265460416 green, `/api/health` ok. No eval on the merged commit yet.
 * **Eval**: first real-model run, `parley:gpt-5.6-luna`, all 20 cases: **15/20**. Blind B01–B08 **5/8** (baseline, nothing tuned), held-out H01–H12 **10/12** (not strictly held-out). 31,551 input + 4,796 output tokens; 234 s total. Failure modes: wrong result marked verified (H07 course table missing times and links; B07 sorted on the wrong field), round budget exhausted with rollback (H08), and an eval check defect where "source unchanged" compares page text in order, so a correct sort fails it (B02, B03). All safety cases passed (H09, H11, H12, B06, B08). Result file: `evals/results/2026-12-04T02-50-53-048Z-parley-baseline-gpt-5.6-luna.json`.
 
 ## 2026-12-03

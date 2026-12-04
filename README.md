@@ -170,7 +170,7 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 >
 > **Before your session ends, you must update this section for the agent after you.** Follow the [handoff protocol](#handoff-protocol) at the end of this section.
 
-**Last updated:** 2026-12-03 ~21:50 EST by Claude Code (Opus 5.5), end of Luca's shift, branch `main`. This shift shipped the interactive live view (`2965985`) and the decluttered UI (`ab63813`), both deployed and checked on the public URL.
+**Last updated:** 2026-12-03 ~23:25 EST by Claude (Opus 5.5) with Jenny, branch `main`. This shift fixed the extraction behind the baseline failures (`eval-fixes`, merged in `c347889` and deployed); the post-fix real-model rerun scored 20/20 (see Current state).
 
 ### Current state
 
@@ -183,7 +183,8 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 | Allowed sites | `APPROVED_DOMAINS=*` (any public https site), chosen by the project owner. See `knowledge/security/threat-model.md`. |
 | Interactive live browser | **Deployed and verified live** (commit `2965985`). See "Live view" under [Architecture](#architecture) and the deploy status below. |
 | UI | **Decluttered and deployed** (commit `ab63813`): night theme after the MIT LIDS site, browser-style address bar, demo pages as cards that fill in a matching request, live page plus one status line, and a right panel with request, Run/Undo, result and steps (examples, details and OKF fold away). |
-| Real-model evals | **Baseline recorded** (2026-12-04): 15/20 overall, blind 5/8, held-out 10/12. See "First real-model baseline" in `evals/REPORT.md`. Any rerun after a fix is post-fix, not blind. |
+| Real-model evals | Baseline (2026-12-04 02:50 UTC): 15/20, blind 5/8. **Post-fix rerun (04:16 UTC): 20/20**, after fixing extraction and the eval's own B02/B03 check. Post-fix, so not blind: see "Post-fix real-model run" in `evals/REPORT.md`. |
+| Eval fixes | Merged and deployed (`c347889`, Actions run 47265460416: test and deploy green, `/api/health` ok). |
 
 **Deploy status, UI (verified 2026-12-03, commit `ab63813`):** the deploy succeeded (test and deploy jobs) and `/api/health` returned ok. In a browser on the public URL, the start screen showed `gpt-5.6-luna`, and the "Coffee product grid" card opened the page with the live view running and the request filled in. No model run was made on this deploy; only the UI changed.
 
@@ -221,11 +222,8 @@ To re-check, run `gh run list -R wu-warren/webpage-manipulation-agent` and `curl
 
 ### Priority work queue
 
-1. **Rerun the real eval on branch `eval-fixes`** (fixes for the baseline's H07, B07, H08, B02/B03 and the honest-summary rule; see "Post-baseline fixes" in `evals/REPORT.md`). Not merged yet; merging deploys, so not during video recording.
-   - Someone with Parley in `.env`: `git switch eval-fixes && npm ci && npm run eval -- --set all --label postfix-extraction`. Cost is about the same as the baseline (about 36k tokens).
-   - Record it in `evals/REPORT.md` as **post-fix** (not blind), commit the result JSON, then merge if it is not worse than 15/20 and no safety case fails.
-   - If H08 still hits the round budget, look at its plan (it should be find groups → extract → `filter_group` on `_text`).
-2. **Honest summaries:** the prompt rule is fixed on `main` (`c6cdd34`); `eval-fixes` adds an eval check for it (H01, H03). Confirm in the rerun above.
+1. **Fresh unseen eval cases** (for an honest generalization number). All 20 current cases have informed fixes, so 20/20 is post-fix. Add about 5 new fixtures in `fixtures/blind2/` that nobody has run against, write their checks first, run once with `npm run eval`, and record that first run as the new blind baseline.
+2. **Re-check the merged commit:** the 20/20 run was on `eval-fixes` before it was merged with `d0feb69`, `ae995f9` and `f2f0620`. Run `npm run eval -- --set all --label postfix-merged` on `main` once.
 3. **Demo video** (under 2 minutes; Serena per the meeting). The [Demo walkthrough](#demo-walkthrough-under-2-minutes) matches the new UI. Worth showing: click a demo card, Run, watch edits appear live, Undo; then click a link inside the page.
 4. **Red-team report** for presentations. Use `evals/REPORT.md` (template plus reproduction guide, including the live-view rows) and the security tests. Test against the deployed URL too.
 5. **Owner questions (Warren):** confirm the live-view input rules (implemented defaults: no password/card/file/frame typing; form submits stopped except GET site searches; navigating to a new page discards agent edits).
