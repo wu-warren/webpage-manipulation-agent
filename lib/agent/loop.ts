@@ -298,6 +298,10 @@ export async function runAgent(opts: {
   } else if (stepIds.length && lastVerifyFailed) {
     status = "partial";
     message += " [Server check: the final verify call reported failed assertions.]";
+  } else if (state.steps.some((s) => !s.verified)) {
+    // kept-but-unverified steps (reduce_motion keeps its changes when motion remains instead of rolling back)
+    status = "partial";
+    message += ` [Server check: kept but not fully verified: ${state.steps.filter((s) => !s.verified).map((s) => s.summary).join("; ").slice(0, 300)}.]`;
   } else {
     status = stepIds.length ? "verified" : state.unjournaled.length ? "applied" : "no_change";
   }

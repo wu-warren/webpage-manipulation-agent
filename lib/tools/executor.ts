@@ -2,7 +2,7 @@
 // and auto-verifies every mutation against the actual DOM. Failed verification rolls the step back.
 import { settlePage } from "../browser/settle";
 import type { Page } from "playwright-core";
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHash } from "node:crypto";
 import { callRuntime, evaluateWithTimeout } from "../runtime/bridge";
 import { TOOL_SCHEMAS, MUTATING, UNJOURNALED, type ToolName, type AssertionT, type WhereT } from "./schemas";
 import { checkUrlSyntax, normalizeUrlInput } from "../security/urls";
@@ -135,6 +135,60 @@ function sortRecords(records: Dataset["records"], field: string, dir: "asc" | "d
   });
   return withIdx.map((x) => x.r);
 }
+
+/**
+ * Fixed page-side code (never model-authored), evaluated as a string so transpiler helpers cannot leak into it:
+ * decodes two PNG screenshots from bytes (no fetch, so page CSP does not apply), diffs them on a coarse grid
+ * and returns the largest changed regions in CSS pixels.
+ */
+const DIFF_REGIONS_JS = `async (a, b, cssW) => {
+  const dec = async (s) => {
+    const bin = atob(s);
+    const u = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    return createImageBitmap(new Blob([u], { type: "image/png" }));
+  };
+  const [ia, ib] = await Promise.all([dec(a), dec(b)]);
+  const w = Math.min(ia.width, ib.width), h = Math.min(ia.height, ib.height);
+  const g = new OffscreenCanvas(w, h).getContext("2d", { willReadFrequently: true });
+  g.drawImage(ia, 0, 0);
+  const da = g.getImageData(0, 0, w, h).data;
+  g.clearRect(0, 0, w, h);
+  g.drawImage(ib, 0, 0);
+  const db = g.getImageData(0, 0, w, h).data;
+  const scale = cssW > 0 ? w / cssW : 1;
+  const cell = Math.max(8, Math.round(32 * scale));
+  const gw = Math.ceil(w / cell), gh = Math.ceil(h / cell);
+  const hit = new Uint8Array(gw * gh);
+  for (let y = 0; y < h; y += 2)
+    for (let x = 0; x < w; x += 2) {
+      const i = (y * w + x) * 4;
+      if (Math.abs(da[i] - db[i]) + Math.abs(da[i + 1] - db[i + 1]) + Math.abs(da[i + 2] - db[i + 2]) > 24) hit[Math.floor(y / cell) * gw + Math.floor(x / cell)] = 1;
+    }
+  const seen = new Uint8Array(gw * gh);
+  const found = [];
+  for (let k = 0; k < hit.length; k++) {
+    if (!hit[k] || seen[k]) continue;
+    const box = { n: 0, x0: gw, y0: gh, x1: 0, y1: 0 };
+    const stack = [k];
+    seen[k] = 1;
+    while (stack.length) {
+      const q = stack.pop();
+      const qx = q % gw, qy = Math.floor(q / gw);
+      box.n++;
+      box.x0 = Math.min(box.x0, qx); box.y0 = Math.min(box.y0, qy);
+      box.x1 = Math.max(box.x1, qx); box.y1 = Math.max(box.y1, qy);
+      const near = [qx + 1 < gw ? q + 1 : -1, qx > 0 ? q - 1 : -1, qy + 1 < gh ? q + gw : -1, qy > 0 ? q - gw : -1];
+      for (const nk of near) if (nk >= 0 && hit[nk] && !seen[nk]) { seen[nk] = 1; stack.push(nk); }
+    }
+    found.push(box);
+  }
+  return found.sort((p, q) => q.n - p.n).slice(0, 5).map((r) => ({
+    x: Math.round((r.x0 * cell) / scale), y: Math.round((r.y0 * cell) / scale),
+    width: Math.round(((r.x1 - r.x0 + 1) * cell) / scale), height: Math.round(((r.y1 - r.y0 + 1) * cell) / scale),
+  }));
+}`;
+
 
 export class ToolExecutor {
   constructor(private page: Page, private key: string, private state: RunState) {}
@@ -484,6 +538,40 @@ export class ToolExecutor {
         return this.autoVerify(name, r.data.stepId, name === "add_css" ? "added stylesheet" : `set ${Object.keys(a.attributes).length} attribute(s)`, [], r.data);
       }
 
+      case "reduce_motion": {
+        const r = await this.rt<{ stepId: string; scope: string; stopped: Record<string, number>; pendingImages: number; overCap: number; cannotStop: unknown; watching: string }>("reduce_motion", { ref: a.ref, txId: tx });
+        if (!r.ok) return r;
+        await this.page.waitForTimeout(300); // let still frames paint and finished animations settle
+        const results = await this.runAssertions([{ type: "motion_stopped", ref: a.ref }], name);
+        const passed = results.length > 0 && results.every((x) => x.pass);
+        const s = r.data.stopped;
+        const summary =
+          `reduced motion (${r.data.scope}): ${s.animationsPaused} animation(s) frozen, ${s.animationsFinished} finished, ${s.videosPaused} video(s) paused, ` +
+          `${s.imagesFrozen} animated image(s) shown as still frames${s.svgsPaused ? `, ${s.svgsPaused} SVG(s) paused` : ""}${s.marqueesStopped ? `, ${s.marqueesStopped} marquee(s) stopped` : ""}`;
+        // Never roll back on a failed check: restarting the motion would hurt the user who asked to stop it.
+        // The step is recorded as unverified instead, so the run cannot report full success.
+        this.state.steps.push({ stepId: r.data.stepId, tool: name, summary, verified: passed });
+        const failed = results.filter((x) => !x.pass);
+        return {
+          ok: true,
+          data: {
+            stepId: r.data.stepId,
+            summary,
+            stopped: s,
+            pendingImages: r.data.pendingImages,
+            overCap: r.data.overCap,
+            cannotStop: r.data.cannotStop,
+            watching: r.data.watching,
+            verified: results.map((x) => `${x.assertion}: ${x.pass ? "pass" : "FAIL"}`),
+            stillMoving: passed ? null : Object.fromEntries(failed.map((f) => [f.assertion, f.actual])),
+            note: passed
+              ? "Motion stopped: DOM motion counts are zero and consecutive screenshots are identical."
+              : "Some motion remains (stillMoving). The changes were kept, not rolled back. hide_elements on a moving iframe/canvas/background element stops it (reversible, but that content is then not shown: say so). Otherwise tell the user exactly what still moves.",
+          },
+          warnings: passed ? undefined : ["motion not fully stopped; changes kept"],
+        };
+      }
+
       case "read_text":
         return this.rt(name, a);
 
@@ -649,6 +737,38 @@ export class ToolExecutor {
       this.markNavigated();
     }
     return nav;
+  }
+
+  /** Four screenshots ~0.5 s apart (like a person watching for 2 s); distinct = number of different frames. */
+  private async screenFrames(clip: { x: number; y: number; width: number; height: number } | null) {
+    const shots: Buffer[] = [];
+    for (let i = 0; i < 4; i++) {
+      if (i) await this.page.waitForTimeout(500);
+      shots.push(await this.page.screenshot({ ...(clip ? { clip } : {}), timeout: 8_000 }));
+    }
+    const hashes = shots.map((b) => createHash("sha256").update(b).digest("hex"));
+    const j = hashes.findIndex((h) => h !== hashes[0]);
+    return { distinct: new Set(hashes).size, shots: shots.length, pair: j > 0 ? ([shots[0]!, shots[j]!] as const) : null };
+  }
+
+  /** Where two screenshots differ (pixel diff in the page by fixed code), named by the element drawn there. */
+  private async movingRegions(pair: readonly [Buffer, Buffer], clip: { x: number; y: number; width: number; height: number } | null) {
+    const cssWidth = clip?.width ?? (this.page.viewportSize()?.width || 0);
+    let boxes: { x: number; y: number; width: number; height: number }[] = [];
+    try {
+      const args = [pair[0].toString("base64"), pair[1].toString("base64"), cssWidth].map((x) => JSON.stringify(x)).join(", ");
+      boxes = (await this.page.evaluate(`(${DIFF_REGIONS_JS})(${args})`)) as typeof boxes;
+    } catch {
+      return [];
+    }
+    const ox = clip?.x ?? 0;
+    const oy = clip?.y ?? 0;
+    const at = boxes.map((r) => ({ type: "at_point", x: ox + r.x + r.width / 2, y: oy + r.y + r.height / 2 }));
+    const o = at.length ? await this.rt<any[]>("observe", { queries: at }) : null;
+    return boxes.map((r, i) => {
+      const el = o?.ok ? o.data[i] : null;
+      return { x: ox + r.x, y: oy + r.y, width: r.width, height: r.height, element: el?.ok ? { ref: el.ref, tag: el.tag, desc: el.desc, text: el.text, frozenImageFrame: el.frozenImageFrame } : null };
+    });
   }
 
   private async groupParentRef(groupRef: string): Promise<string | null> {
@@ -843,6 +963,34 @@ export class ToolExecutor {
           const ob = o.ok ? o.data[0] : null;
           const problems = ob?.ok && ob.metrics ? layoutProblems(c.before, ob.metrics as LayoutMetrics) : ["could not measure layout"];
           push("layout_guard(title, main and neighbours not squeezed)", problems.length === 0, "no element narrowed below 80% or wrapped, no sideways scroll", problems.length ? problems.join("; ") : "ok");
+          break;
+        }
+        case "motion_stopped": {
+          const o = await this.rt<any[]>("observe", { queries: [{ type: "motion", ref: c.ref }] });
+          const ob = o.ok ? o.data[0] : null;
+          if (!ob?.ok) {
+            push("motion_stopped(dom)", false, "readable", ob?.error ?? (o.ok ? "error" : o.error.code));
+            break;
+          }
+          const dom = { runningAnimations: ob.runningAnimations, playingVideos: ob.playingVideos, unfrozenAnimatedImages: ob.unfrozenAnimatedImages, unpausedSvgs: ob.unpausedSvgs };
+          const domPass = Object.values(dom).every((n) => n === 0);
+          const samples = [...(ob.runningSamples ?? []), ...(ob.unfrozenSamples ?? [])].slice(0, 6);
+          push(`motion_stopped(dom${c.ref ? " " + c.ref : ""})`, domPass, "0 running animations, 0 playing videos, 0 unfrozen animated images, 0 running SVG animations", domPass ? dom : { ...dom, samples });
+          let visualPass = true;
+          if (!(c.ref && !ob.clip)) {
+            // (an element outside the viewport has no screenshot evidence either way: no visual assertion is recorded)
+            const vis = await this.screenFrames(ob.clip ?? null);
+            visualPass = vis.distinct === 1;
+            const regions = !visualPass && vis.pair ? await this.movingRegions(vis.pair, ob.clip ?? null) : [];
+            push(
+              "viewport_static",
+              visualPass,
+              "1 distinct frame in 4 screenshots ~0.5 s apart",
+              visualPass ? { distinctFrames: 1 } : { distinctFrames: vis.distinct, movingRegions: regions, notStoppableOnPage: ob.cannotStop },
+            );
+          }
+          // an explicit verify that passes upgrades earlier reduce_motion steps (e.g. after the agent hid a moving iframe)
+          if (tool === "verify" && domPass && visualPass && !c.ref) for (const s of this.state.steps) if (s.tool === "reduce_motion") s.verified = true;
           break;
         }
       }

@@ -31,6 +31,7 @@ const Assertion = z.discriminatedUnion("type", [
   z.object({ type: z.literal("source_unchanged"), groupRef: GroupRef.optional(), refs: z.array(Ref).max(100).optional() }),
   z.object({ type: z.literal("table_rows"), tableRef: Ref, expected: z.number().int().min(0).max(300) }),
   z.object({ type: z.literal("protected_visible") }),
+  z.object({ type: z.literal("motion_stopped"), ref: Ref.optional() }),
 ]);
 export type AssertionT = z.infer<typeof Assertion>;
 
@@ -104,6 +105,7 @@ export const TOOL_SCHEMAS = {
     .object({ ref: Ref, attributes: z.record(z.string().regex(/^[a-zA-Z_:][a-zA-Z0-9_:.-]{0,60}$/), z.string().max(20000).nullable()).describe("value null removes the attribute") })
     .strict(),
   add_css: z.object({ css: z.string().min(1).max(100000).describe("a stylesheet added to the page, e.g. 'body{background:#111;color:#eee}'") }).strict(),
+  reduce_motion: z.object({ ref: Ref.optional().describe("limit to this element; omit for the whole page") }).strict(),
   read_text: z.object({ ref: Ref.optional(), offset: z.number().int().min(0).optional(), limit: z.number().int().min(100).max(30000).optional() }).strict(),
   run_script: z
     .object({ code: z.string().min(1).max(50000).describe("JavaScript function body run in the page; may use await; `return` a JSON-serializable value") })
@@ -157,7 +159,7 @@ export type ToolName = keyof typeof TOOL_SCHEMAS;
 export const TOOL_NAMES = Object.keys(TOOL_SCHEMAS) as ToolName[];
 export const MUTATING: ReadonlySet<ToolName> = new Set([
   "compare_unit_prices", "hide_elements", "set_styles", "add_labels", "reorder_group", "filter_group", "render_table",
-  "replace_text", "convert_recipe_units", "block_ads", "set_text", "set_html", "insert_html", "add_summary", "remove_elements", "set_attributes", "add_css", "run_script",
+  "replace_text", "convert_recipe_units", "block_ads", "set_text", "set_html", "insert_html", "add_summary", "remove_elements", "set_attributes", "add_css", "reduce_motion", "run_script",
   "click", "type_text", "press_key", "navigate", "go_back", "go_forward", "reload",
 ]);
 /** Tools whose effects the undo journal cannot reverse. */
@@ -186,6 +188,8 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   remove_elements: "Delete elements from the DOM entirely (unlike hide). Reversible.",
   set_attributes: "Set or remove attributes (href, src, alt, class, id, title, contenteditable, aria-*, data-*...). null removes. Reversible.",
   add_css: "Add a page-wide stylesheet (selectors, :hover, @media, dark mode, fonts, layout). Best for sweeping visual changes. Reversible.",
+  reduce_motion:
+    "Stop motion for photosensitive/vestibular users: freezes CSS and script animations, pauses videos (and keeps them paused), shows animated GIF/WebP images as a still frame (content stays visible), pauses SVG animations and marquees, and keeps freezing content the page adds later. Then checks the DOM and compares screenshots; returns what still moves (iframes, script-drawn canvases, CSS background GIFs) instead of rolling back. Reversible.",
   read_text: "Read the page's (or an element's) visible text in chunks. Use it to see the actual wording before editing, summarizing or translating.",
   run_script: "Run arbitrary JavaScript in the page (function body; can use await; return a JSON value). Escape hatch for anything other tools cannot do. NOT undoable by the journal — prefer other tools when they suffice.",
   click: "Click an element (links, buttons, tabs, toggles) like a user. May navigate; refs from the old page become stale. Not undoable.",
@@ -200,7 +204,7 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   reorder_group: "Reorder the actual items of a group (keeps original nodes). Use calcId to sort by unit price (unrankable items go last) or datasetId+sortBy for a field. Refused if the sort field could not be read for most items: re-extract it first.",
   filter_group: "Show only matching items of a group, hiding others reversibly. Use datasetId+where for data-driven filters; for a word that appears on the items (e.g. a 'vegetarian' tag) use where {field:'_text', op:'contains'}.",
   render_table: "Insert an agent-generated table built from a dataset (safe text + validated links) before/after an anchor. Optional sort, filter and unit-price column. Item links are carried over automatically. Refused if a column is unknown for every row or the sort field is unread for most rows: re-extract with a better hint, or leave the column out and say so.",
-  verify: "Independently re-check the live DOM: hidden/visible, removed, style, text_count, labels_present, sorted_by_unit_price, source_unchanged, table_rows, protected_visible.",
+  verify: "Independently re-check the live DOM: hidden/visible, removed, style, text_count, labels_present, sorted_by_unit_price, source_unchanged, table_rows, protected_visible, motion_stopped (DOM counts + screenshots).",
   undo_last_step: "Revert the most recent change made in this run (use when a result is wrong).",
   finish: "End the run. outcome=done after the change is made; needs_clarification to ask ONE question; cannot_do only if it is technically impossible.",
 };

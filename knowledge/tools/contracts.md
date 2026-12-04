@@ -18,6 +18,9 @@ Invariants enforced in code:
 * `add_summary` takes plain text only (rendered with `textContent` in an agent-marked `<aside>`). Placement candidates are tried in order (anchor if given, start of the article body, before the first paragraph, enclosing containers, below the title row, start of main); flex/grid rows, inline, table and table-row parents and fixed/sticky regions are skipped. Each insertion is measured before/after with `layoutProblems` (`lib/tools/summary.ts`, shared by runtime and executor) and removed again if the h1, main content, container or a neighbour narrows below 80%, the h1 gains 2+ lines, the page scrolls sideways or the block is a sliver.
 * `protected_visible` compares main-content text with a baseline that is re-read after every successful `TEXT_CHANGING_TOOLS` call (`lib/tools/executor.ts`), so intended edits pass and unrequested text changes after them still fail.
 
+* Effects that are not plain DOM edits (paused videos/animations/SVG, document listeners, a MutationObserver) are journaled as `custom` patches: fixed runtime closures `undo()` and `intact()`, used by `undo_steps` and `step_status`.
+* `reduce_motion` is the one mutation that is not rolled back on a failed check (restarting motion would harm the user who asked to stop it): the step is kept, recorded `verified: false`, the result carries `stillMoving`, and the run ends `partial`. A later passing `verify` with `motion_stopped` (whole page) upgrades it.
+
 Decisions: inline `!important` style for hiding (beats site CSS) rather than an injected class; reorder moves original nodes into the original item slots so non-item siblings keep their positions.
 
 See [unit-price comparison](../playbooks/unit-price.md) and [threat model](../security/threat-model.md).

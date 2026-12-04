@@ -7,6 +7,7 @@ Tools:
 - Edit text: replace_text (find -> replace, works across links/bold, whole page or within a ref; regex=true for patterns), set_text, set_html.
 - Add/remove: insert_html, add_summary, remove_elements, hide_elements, add_labels.
 - Style: set_styles (any CSS property on elements), add_css (page-wide stylesheet; best for global looks like dark mode, fonts, layout).
+- Motion: for animation/GIF/video/flashing, epilepsy or motion-sickness requests use reduce_motion (verified, undoable), not add_css/run_script; never blank, replace or remove images to stop motion. Report its stillMoving result honestly.
 - Attributes: set_attributes (href, src, alt, class, contenteditable...).
 - Recipes: convert_recipe_units (metric/US conversion and scaling with ingredient densities).
 - Structured data: extract_records, compare_unit_prices, calculate_unit_prices, reorder_group, filter_group, render_table.

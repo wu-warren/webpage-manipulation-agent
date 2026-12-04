@@ -3,10 +3,11 @@
 // pipeline, UI and tools can be exercised offline. Results produced with it are not end-to-end model evidence.
 import type { Completion, Message, ModelProvider, ToolCall } from "../provider";
 
-type Intent = "unit_price" | "hide" | "readability" | "table" | "filter" | "unknown";
+type Intent = "unit_price" | "hide" | "readability" | "table" | "filter" | "motion" | "unknown";
 
 export function classify(instruction: string): Intent {
   const s = instruction.toLowerCase();
+  if (/\b(animations?|animated|motion|epilep\w*|seizures?|gifs?|flashing|vestibular)\b/.test(s)) return "motion";
   if (/unit price|per (oz|ounce|gram|g|lb|pound|ml|liter|litre|unit|100)|best value|price per|cheapest per/.test(s)) return "unit_price";
   if (/\btable\b|catalog|spreadsheet/.test(s)) return "table";
   if (/show only|only show|filter|just show/.test(s)) return "filter";
@@ -77,6 +78,12 @@ export class MockScriptedProvider implements ModelProvider {
 
     if (n("inspect_page") === 0) return call("inspect_page", {});
     const page = results(req.messages, "inspect_page")[0]?.data;
+
+    if (intent === "motion") {
+      if (n("reduce_motion") === 0) return call("reduce_motion", {});
+      const still = last?.data?.stillMoving;
+      return finish(last?.ok ? "done" : "cannot_do", last?.ok ? `${last.data.summary}.${still ? ` Still moving: ${JSON.stringify(still).slice(0, 300)}` : ""}` : `Could not reduce motion: ${last?.error?.message ?? "unknown"}`);
+    }
 
     if (intent === "hide") {
       const term = s.match(/(?:hide|remove|get rid of)\s+(?:the\s+|all\s+)?([a-z -]{3,30}?)(?:\s+(?:box|section|popup|banner))?(?:$|[.,]| and| but)/)?.[1]?.trim();
