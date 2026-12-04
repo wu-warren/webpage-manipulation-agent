@@ -15,6 +15,8 @@ Invariants enforced in code:
 * Every mutation is one journal step (style value + priority + whether a style attribute existed, attributes, inserted nodes, sibling order). Auto-verification runs after each step; failure → step undone and error returned.
 * `hide_elements` is all-or-nothing with hard protection for main content and >50% of page text; soft protection (nav, h1, form areas outside overlays) needs `userExplicitlyRequested`.
 * Extraction ignores page-hidden text and struck-through prices; ambiguous multiple prices yield null with a warning.
+* `add_summary` takes plain text only (rendered with `textContent` in an agent-marked `<aside>`). Placement candidates are tried in order (anchor if given, start of the article body, before the first paragraph, enclosing containers, below the title row, start of main); flex/grid rows, inline, table and table-row parents and fixed/sticky regions are skipped. Each insertion is measured before/after with `layoutProblems` (`lib/tools/summary.ts`, shared by runtime and executor) and removed again if the h1, main content, container or a neighbour narrows below 80%, the h1 gains 2+ lines, the page scrolls sideways or the block is a sliver.
+* `protected_visible` compares main-content text with a baseline that is re-read after every successful `TEXT_CHANGING_TOOLS` call (`lib/tools/executor.ts`), so intended edits pass and unrequested text changes after them still fail.
 
 Decisions: inline `!important` style for hiding (beats site CSS) rather than an injected class; reorder moves original nodes into the original item slots so non-item siblings keep their positions.
 
