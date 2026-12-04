@@ -25,14 +25,13 @@ describe("URL policy (only private-network hosts are blocked)", () => {
     for (const u of ["https://en.wikipedia.org/wiki/Coffee", "http://example.org/", "https://example.org:8443/x", "https://evil.com/", "news.ycombinator.com", "https://8.8.8.8/", "https://fixtures.wma.invalid/dev/grocery-a.html"])
       expect(checkUrlSyntax(u).ok, u).toBe(true);
   });
-  it("address bar: search text goes to the search engine, hosts get https://", async () => {
+  it("address bar: only web addresses; plain words are rejected, hosts get https://", async () => {
     const { normalizeUrlInput } = await import("@/lib/security/urls");
-    expect(normalizeUrlInput("alan turing")).toBe("https://www.google.com/search?q=alan%20turing");
-    expect(normalizeUrlInput("enigma")).toBe("https://www.google.com/search?q=enigma");
-    expect(normalizeUrlInput("what is 2+2?")).toBe("https://www.google.com/search?q=what%20is%202%2B2%3F")
-    process.env.SEARCH_URL = "https://en.wikipedia.org/w/index.php?search=";
-    expect(normalizeUrlInput("enigma")).toBe("https://en.wikipedia.org/w/index.php?search=enigma");
-    delete process.env.SEARCH_URL;;
+    for (const t of ["alan turing", "enigma", "what is 2+2?"]) {
+      const r = checkUrlSyntax(t);
+      expect(r.ok, t).toBe(false);
+      if (!r.ok) expect(r.reason).toMatch(/web address/);
+    }
     expect(normalizeUrlInput("en.wikipedia.org/wiki/Enigma")).toBe("https://en.wikipedia.org/wiki/Enigma");
     expect(normalizeUrlInput("example.com:8080/x")).toBe("https://example.com:8080/x");
     expect(normalizeUrlInput("http://example.org")).toBe("http://example.org");

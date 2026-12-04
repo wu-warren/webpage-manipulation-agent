@@ -386,7 +386,7 @@ export default function Home() {
             }}
           >
             <span className="lock">{(session?.url ?? address).startsWith("http://") ? "⚠︎" : "🔒"}</span>
-            <input value={address} onChange={(e) => setAddress(e.target.value)} onFocus={(e) => e.target.select()} aria-label="Address bar" placeholder="Search or type a URL" spellCheck={false} disabled={running} />
+            <input value={address} onChange={(e) => setAddress(e.target.value)} onFocus={(e) => e.target.select()} aria-label="Address bar" placeholder="Type a URL" spellCheck={false} disabled={running} />
           </form>
         </div>
         <div className="viewport" ref={viewportRef} tabIndex={0} onKeyDown={onPageKey}>

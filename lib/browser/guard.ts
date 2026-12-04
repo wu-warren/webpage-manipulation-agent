@@ -3,7 +3,6 @@
 import type { BrowserContext, Route } from "playwright-core";
 import { FIXTURE_HOST, hostResolvesPublic, isPrivateIP } from "../security/urls";
 import { FIXTURES } from "../fixtures/fixtures.generated";
-import { SEARCH_HOST, searchPageHtml } from "../search/brave";
 import { isIP } from "node:net";
 
 export interface GuardStats { blocked: { url: string; reason: string }[]; killed?: boolean }
@@ -17,7 +16,7 @@ function fixtureResponse(route: Route, pathname: string) {
   return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: html, headers: { "Cache-Control": "no-store" } });
 }
 
-export async function decide(rawUrl: string, isNav: boolean, opts: GuardOptions): Promise<{ allow: true } | { allow: false; reason: string } | { fixture: string } | { search: string }> {
+export async function decide(rawUrl: string, isNav: boolean, opts: GuardOptions): Promise<{ allow: true } | { allow: false; reason: string } | { fixture: string }> {
   let u: URL;
   try {
     u = new URL(rawUrl);
@@ -28,7 +27,6 @@ export async function decide(rawUrl: string, isNav: boolean, opts: GuardOptions)
   if (u.protocol !== "https:" && u.protocol !== "http:" && u.protocol !== "wss:" && u.protocol !== "ws:") return { allow: false, reason: `scheme ${u.protocol}` };
   const host = u.hostname.toLowerCase();
   if (host === FIXTURE_HOST) return opts.allowFixtures ? { fixture: u.pathname } : { allow: false, reason: "fixtures disabled" };
-  if (host === SEARCH_HOST) return { search: u.href };
   void isNav;
   const bare = host.replace(/^\[|\]$/g, "");
   if (isIP(bare)) return isPrivateIP(bare) ? { allow: false, reason: "private IP" } : { allow: true };
@@ -56,10 +54,6 @@ export async function installGuard(context: BrowserContext, opts: GuardOptions, 
     const isNav = req.isNavigationRequest();
     const d = await decide(req.url(), isNav, opts);
     if ("fixture" in d) return fixtureResponse(route, d.fixture);
-    if ("search" in d) {
-      if (!isNav) return route.fulfill({ status: 404, contentType: "text/plain", body: "" });
-      return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: await searchPageHtml(d.search), headers: { "Cache-Control": "no-store" } });
-    }
     if (!d.allow) {
       if (stats.blocked.length < 50) stats.blocked.push({ url: req.url().split("?")[0]!.slice(0, 200), reason: d.reason });
       return route.abort("blockedbyclient");

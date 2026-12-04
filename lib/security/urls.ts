@@ -2,7 +2,6 @@
 // themselves; the browser adapter re-checks every request at egress (see lib/browser/guard.ts).
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { SEARCH_HOST, braveConfigured, searchPageUrl } from "../search/brave";
 
 export const FIXTURE_HOST = "fixtures.wma.invalid"; // .invalid never resolves; served by request interception
 export const FIXTURE_ORIGIN = `https://${FIXTURE_HOST}`;
@@ -35,18 +34,7 @@ export function isPrivateIP(ip: string): boolean {
   return true;
 }
 
-/**
- * Search for non-URL address-bar text. If BRAVE_SEARCH_API_KEY is set (and SEARCH_URL is not), results come
- * from the Brave Search API and are shown on a page we render (see lib/search/brave.ts) - no CAPTCHA.
- * Otherwise the query goes to SEARCH_URL (query appended, URL-encoded), default Google, which shows repeated
- * CAPTCHAs to the headless browser. Google's own search API is closed to new customers (checked 2026-12-04).
- */
-export function searchUrlPrefix(): string {
-  const v = process.env.SEARCH_URL;
-  return v && /^https:\/\/[^\s]+$/.test(v) ? v : "https://www.google.com/search?q=";
-}
-
-/** True when address-bar text is a search query rather than a URL (like Chrome's omnibox). */
+/** True when address-bar text is plain words rather than a web address (the address bar only accepts URLs). */
 export function looksLikeSearch(t: string): boolean {
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t) || /^(about|data|javascript|mailto|file):/i.test(t)) return false;
   if (/\s/.test(t)) return true;
@@ -54,11 +42,11 @@ export function looksLikeSearch(t: string): boolean {
   return !host.includes(".") && !/^localhost(:\d+)?$/i.test(host) && !/^\[[0-9a-f:]+\]/i.test(host);
 }
 
-/** Accepts what a browser address bar accepts: search text becomes a web search; adds https:// when the scheme is missing. */
+/** Address-bar input: adds https:// when the scheme is missing. Plain words are left as is (checkUrlSyntax rejects them). */
 export function normalizeUrlInput(raw: string): string {
   const t = (raw ?? "").trim();
   if (!t) return t;
-  if (looksLikeSearch(t)) return braveConfigured() && !process.env.SEARCH_URL ? searchPageUrl(t) : searchUrlPrefix() + encodeURIComponent(t);
+  if (looksLikeSearch(t)) return t;
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t) || /^(about|data|javascript|mailto|file):/i.test(t)) return t;
   return "https://" + t;
 }
@@ -70,6 +58,7 @@ export function normalizeUrlInput(raw: string): string {
  */
 export function checkUrlSyntax(raw: string): UrlCheck {
   if (typeof raw !== "string" || raw.length > 4096) return { ok: false, reason: "URL too long" };
+  if (looksLikeSearch(raw.trim())) return { ok: false, reason: "Enter a web address, like en.wikipedia.org (search is not supported)" };
   let url: URL;
   try {
     url = new URL(normalizeUrlInput(raw));
@@ -78,7 +67,7 @@ export function checkUrlSyntax(raw: string): UrlCheck {
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") return { ok: false, reason: "Only http(s) URLs can be opened" };
   const host = url.hostname.toLowerCase();
-  if (host === FIXTURE_HOST || host === SEARCH_HOST) return { ok: true, url, fixture: true }; // virtual hosts served by us
+  if (host === FIXTURE_HOST) return { ok: true, url, fixture: true }; // virtual host served by us
   const bare = host.replace(/^\[|\]$/g, "");
   if (isIP(bare)) return isPrivateIP(bare) ? { ok: false, reason: "Private-network addresses are blocked" } : { ok: true, url, fixture: false };
   if (!host.includes(".") || /\.(local|localhost|internal|invalid|test|home|lan|corp)$/.test(host) || host === "localhost") {

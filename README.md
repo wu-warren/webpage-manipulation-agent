@@ -173,7 +173,7 @@ Unless a row says otherwise, "local mode" means local Chromium with the in-memor
 
 **Last updated:** 2026-12-04 by Claude Code (Opus 5.5), branch `agent-implementation` merged into `main` (with the teammates' live view and eval fixes) and deployed from `main`.
 
-> **2026-12-04 change (owner request): guardrails removed.** The agent now does anything that is technically possible: edit any text (including prices), insert/remove HTML, any CSS, click/type/navigate, and run arbitrary JavaScript (`run_script`). Removed: domain allowlist, protected regions, price/label filters, CSS allowlist, contrast guard, and automatic "source unchanged" rollback. Budgets raised (25 rounds, 80 tool calls, 240 s by default). **Kept:** the block on private/loopback/metadata addresses (protects the server running the browser), sessions/ownership/rate limits, and the undo journal. The demo fixture picker was removed from the UI; the default page is Wikipedia (`DEFAULT_URL` overrides it). Non-URL text in the address bar runs a search: with `BRAVE_SEARCH_API_KEY` set, results come from the Brave Search API on a page the app renders (no CAPTCHA); otherwise it opens `SEARCH_URL` (default Google, which shows the headless browser repeated CAPTCHAs). Google's own search API is closed to new customers. Fixtures remain for tests and evals. Parts of `CLAUDE.md` and older eval cases (e.g. refusing price edits) no longer describe intended behavior.
+> **2026-12-04 change (owner request): guardrails removed.** The agent now does anything that is technically possible: edit any text (including prices), insert/remove HTML, any CSS, click/type/navigate, and run arbitrary JavaScript (`run_script`). Removed: domain allowlist, protected regions, price/label filters, CSS allowlist, contrast guard, and automatic "source unchanged" rollback. Budgets raised (25 rounds, 80 tool calls, 240 s by default). **Kept:** the block on private/loopback/metadata addresses (protects the server running the browser), sessions/ownership/rate limits, and the undo journal. The demo fixture picker was removed from the UI; the default page is Wikipedia (`DEFAULT_URL` overrides it). The address bar accepts web addresses only; plain words are rejected (address-bar search was removed on 2026-12-04 at the owner's request). Fixtures remain for tests and evals. Parts of `CLAUDE.md` and older eval cases (e.g. refusing price edits) no longer describe intended behavior.
 
 > Earlier handoff (2026-12-03, by a teammate): 2026-12-03 ~23:25 EST by Claude (Opus 5.5) with Jenny, branch `main`. This shift fixed the extraction behind the baseline failures (`eval-fixes`, merged in `c347889` and deployed); the post-fix real-model rerun scored 20/20 (see Current state).
 
@@ -332,8 +332,6 @@ Dev helpers: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices p
 | `AGENT_MAX_ROUNDS` / `AGENT_MAX_TOOL_CALLS` / `AGENT_RUN_TIMEOUT_MS` | no | Run budget (defaults 25 / 80 / 240000; hard caps 60 / 200 / 900000) |
 | `AGENT_PRE_INSPECT` | no | `1` (default): the server runs `inspect_page` before the first model call, saving one model round per run (median 11.1 s → 8.3 s per eval task). `0` turns it off. |
 | `SESSION_TTL_SECONDS` | no | Session lifetime (default 600) |
-| `BRAVE_SEARCH_API_KEY` | no | Brave Search API key for address-bar search (results page rendered by the app at `https://search.wma.invalid`, a virtual host served inside the remote browser). On Azure store it as a secret (below). |
-| `SEARCH_URL` | no | Search URL used when there is no Brave key, or to override it (query appended). Default `https://www.google.com/search?q=`. |
 | `RATE_LIMIT_RUNS_PER_HOUR`, `RATE_LIMIT_SESSIONS_PER_HOUR`, `GLOBAL_RUNS_PER_DAY` | no | Per-owner runs/hour (default 600), page opens/hour (default 1000), global runs/day (default 1000). Per-IP limits are 3× the per-owner limits. |
 
 ### MIT Parley setup
@@ -571,11 +569,6 @@ Teammates need **GitHub write access only**. They need no Azure account and no s
 **Changing runtime config:**
 - Settings: `az containerapp update -g webpage-agent-rg -n webpage-agent --set-env-vars KEY=value`
 - Secrets: `az containerapp secret set ...`, then restart the revision.
-- Brave Search key (address-bar search):
-  ```sh
-  read -rs KEY && az containerapp secret set -g webpage-agent-rg -n webpage-agent --secrets "brave-search-api-key=$KEY" -o none && unset KEY
-  az containerapp update -g webpage-agent-rg -n webpage-agent --set-env-vars BRAVE_SEARCH_API_KEY=secretref:brave-search-api-key -o none
-  ```
 
 **Changing the model:**
 
