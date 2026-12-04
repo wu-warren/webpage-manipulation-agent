@@ -39,7 +39,7 @@ function intentOf(run: ExportRun): string | null {
   if (run.usedSteps.some((u) => u.tool === "calculate_unit_prices" || u.tool === "compare_unit_prices")) return "unit_price";
   if (tools.has("render_table")) return "table";
   if (tools.has("filter_group")) return "filter";
-  if (tools.has("set_styles")) return "readability";
+  if (tools.has("readability") || tools.has("set_styles")) return "readability";
   if (tools.has("hide_elements")) return "cleanup";
   return null;
 }
