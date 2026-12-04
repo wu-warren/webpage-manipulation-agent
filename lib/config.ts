@@ -33,6 +33,7 @@ export interface AppConfig {
     runTimeoutMs: number;
     sessionTtlSec: number;
     runsPerHour: number;
+    sessionsPerHour: number;
     globalRunsPerDay: number;
     maxInstructionChars: number;
     maxObservationBytes: number;
@@ -58,7 +59,7 @@ export function getConfig(): AppConfig {
     mode,
     public: mode !== "local",
     publicOrigin,
-    maxBrowserSessions: int("MAX_BROWSER_SESSIONS", mode === "local" ? 20 : 6, 1, 50),
+    maxBrowserSessions: int("MAX_BROWSER_SESSIONS", mode === "local" ? 50 : 20, 1, 500),
     disabled: process.env.WMA_DISABLED === "1" || process.env.WMA_DISABLED === "true",
     limits: {
       maxRounds: int("AGENT_MAX_ROUNDS", 25, 1, 60),
@@ -66,8 +67,9 @@ export function getConfig(): AppConfig {
       maxRepairs: 6,
       runTimeoutMs: int("AGENT_RUN_TIMEOUT_MS", 240_000, 5_000, 900_000),
       sessionTtlSec: int("SESSION_TTL_SECONDS", 1800, 60, 21_600),
-      runsPerHour: int("RATE_LIMIT_RUNS_PER_HOUR", 30, 1, 1000),
-      globalRunsPerDay: int("GLOBAL_RUNS_PER_DAY", 500, 1, 100_000),
+      runsPerHour: int("RATE_LIMIT_RUNS_PER_HOUR", 500, 1, 100_000),
+      sessionsPerHour: int("RATE_LIMIT_SESSIONS_PER_HOUR", 1000, 1, 100_000),
+      globalRunsPerDay: int("GLOBAL_RUNS_PER_DAY", 20_000, 1, 10_000_000),
       maxInstructionChars: 20_000,
       maxObservationBytes: 120_000,
     },

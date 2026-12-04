@@ -323,7 +323,7 @@ Dev helpers: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices p
 |---|---|---|
 | `APP_MODE` | yes | `local`: your machine; mock planner allowed. `server`: one always-on public container with in-process Chromium and in-memory store; signing secret required; mock refused; Secure cookies. `production`: serverless or multi-instance; Browserbase + Upstash required, fails closed without them. |
 | `PUBLIC_ORIGIN` | server/production | Public origin, e.g. `https://<user>-<space>.hf.space`. POST/DELETE requests must carry exactly this `Origin` (CSRF protection behind proxies). |
-| `MAX_BROWSER_SESSIONS` | no | Concurrent isolated browser contexts in local/server mode (default 6 in server mode). Idle contexts are closed after TTL + 60 s. |
+| `MAX_BROWSER_SESSIONS` | no | Concurrent isolated browser contexts = concurrent users in local/server mode (default 20 in server mode, 50 local; max 500). Each context costs roughly 100–300 MB of RAM, so size the container accordingly. Idle contexts are closed after TTL + 60 s. |
 | `CHROMIUM_NO_SANDBOX` | no | `1` only in containers that can't run Chromium's sandbox (the Dockerfile sets it) |
 | `WMA_DISABLED` | no | `1` = global kill switch (503 on session/run) |
 | `PARLEY_API_KEY` | for real runs | MIT Parley key (from https://parley.mit.edu, "Parley API") |
@@ -338,9 +338,9 @@ Dev helpers: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices p
 | `SESSION_SIGNING_SECRET` | production | ≥32 chars, e.g. `openssl rand -hex 32`. Local mode generates an ephemeral one. |
 | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | production | Sessions, locks, idempotency keys, rate limits |
 | `APPROVED_DOMAINS` | yes | Comma-separated reviewed public domains (subdomains included), or `*` for any public https site. Fixtures are always available. With `*`, every other check still applies: https only, port 443, no IP literals or internal names, DNS must resolve public for every request, WebSockets/popups/downloads blocked. If the browser actually connects to a private IP (DNS rebinding), the session is killed. A small rebinding window remains; see the threat model. |
-| `AGENT_MAX_ROUNDS` / `AGENT_MAX_TOOL_CALLS` / `AGENT_RUN_TIMEOUT_MS` | no | Run budget (defaults 8 / 20 / 55000; hard caps 12 / 30 / 280000) |
+| `AGENT_MAX_ROUNDS` / `AGENT_MAX_TOOL_CALLS` / `AGENT_RUN_TIMEOUT_MS` | no | Run budget (defaults 25 / 80 / 240000; hard caps 60 / 200 / 900000) |
 | `SESSION_TTL_SECONDS` | no | Session lifetime (default 600) |
-| `RATE_LIMIT_RUNS_PER_HOUR`, `GLOBAL_RUNS_PER_DAY` | no | Per-owner and global spend caps (per-IP limit is 3× the per-owner limit) |
+| `RATE_LIMIT_RUNS_PER_HOUR`, `RATE_LIMIT_SESSIONS_PER_HOUR`, `GLOBAL_RUNS_PER_DAY` | no | Per-owner runs/hour (default 500), page opens/hour (default 1000), global runs/day (default 20000). Per-IP limits are 3× the per-owner limits. |
 
 ### MIT Parley setup
 

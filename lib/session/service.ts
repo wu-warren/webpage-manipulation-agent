@@ -98,8 +98,8 @@ async function rateLimit(ownerId: string, ipHash: string, kind: "run" | "session
   const kv = getStore();
   const hour = Math.floor(Date.now() / 3_600_000);
   if (kind === "session") {
-    if ((await kv.incr(K.rlSessions(ownerId, hour), 3700)) > 20) throw new HttpError(429, "rate_limited", "Too many sessions this hour.");
-    if ((await kv.incr(K.rlIp(ipHash + ":s", hour), 3700)) > 60) throw new HttpError(429, "rate_limited", "Too many sessions from this network this hour.");
+    if ((await kv.incr(K.rlSessions(ownerId, hour), 3700)) > L.sessionsPerHour) throw new HttpError(429, "rate_limited", `Too many pages opened this hour (limit ${L.sessionsPerHour}; RATE_LIMIT_SESSIONS_PER_HOUR).`);
+    if ((await kv.incr(K.rlIp(ipHash + ":s", hour), 3700)) > L.sessionsPerHour * 3) throw new HttpError(429, "rate_limited", "Too many pages opened from this network this hour.");
     return;
   }
   if ((await kv.incr(K.rlOwner(ownerId, hour), 3700)) > L.runsPerHour) throw new HttpError(429, "rate_limited", `Run limit reached (${L.runsPerHour}/hour).`);
