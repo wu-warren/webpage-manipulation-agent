@@ -1,6 +1,7 @@
 # Single always-on instance: Next.js + in-process Chromium (APP_MODE=server).
-# Built for Hugging Face Spaces (Docker SDK, port 7860) but works on any container host
-# (Render, Railway, Fly.io, a VM). Secrets come from the host's secret settings, never from the image.
+# Deployed on Azure Container Apps (see README "Deployment"); port 7860 is a leftover from the first
+# Hugging Face plan and is kept. Works on any container host. Secrets come from the host's secret
+# settings, never from the image.
 FROM node:22-bookworm-slim
 
 ENV NEXT_TELEMETRY_DISABLED=1 \

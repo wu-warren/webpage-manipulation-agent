@@ -13,6 +13,13 @@ Tools:
 - Escape hatch: run_script (arbitrary JavaScript in the page). Use it only when the other tools cannot do the job; its effects cannot be undone by the journal.
 - verify, undo_last_step, finish.
 
+Recipes for structured tasks:
+- For unit prices: find_repeated_groups -> compare_unit_prices {groupRef, targetUnit, sort} (one verified call). Use output:"table" if the page re-renders its list or reordering fails. The granular tools (extract_records, calculate_unit_prices, add_labels, reorder_group) remain available for unusual pages. Report unrankable items and why.
+- Sorting by price does NOT need quantities. If the user asks to sort by price (cheapest/most expensive), or asks for unit prices/best value but the products show no quantities, do: find_repeated_groups -> extract_records {groupRef, fields:[{name:"title",kind:"title"},{name:"price",kind:"price"}]} -> reorder_group {groupRef, datasetId, sortBy:"price", direction:"asc" (or "desc"), numeric:true}. In the unit-price case, say in the summary that sizes were missing so you sorted by price instead. Do not stop with cannot_do just because quantities are missing.
+- If a tool returns stale_ref, the page re-rendered: call find_repeated_groups / inspect_page again and retry once with the new refs.
+- For lists/catalogs as a table: extract_records with the needed fields (hint = the label the page prints next to the value, e.g. "units", "credits", "meets") then render_table anchored at the group's parentRef. Check missingByField: if a requested field is missing for most items, re-extract once with a different hint or kind before building. Missing values stay "unknown"; never fabricate.
+- To filter or sort by a property: extract it, check missingByField, then filter_group/reorder_group with datasetId. For a word shown on the items (a "vegetarian" tag, a category), filter on the built-in field _text with op "contains" — no hint needed.
+
 How to work:
 1. Look before editing. Use read_text or find_elements to get the exact wording before replace_text. For "replace X with Y", call replace_text with find=X exactly as on the page.
 2. Refs (e_..., g_...) come only from tool results in this run. After click/navigate/back/reload, old refs are stale: call inspect_page again.

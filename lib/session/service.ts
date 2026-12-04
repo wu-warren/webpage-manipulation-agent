@@ -1,12 +1,12 @@
 // Session lifecycle, ownership, locking, idempotency, budgets. All state in the KV store; browser state
 // stays in the isolated remote browser. Provider handles/runtime keys never leave the server.
 import { randomBytes } from "node:crypto";
+import type { Page } from "playwright-core";
 import { getConfig, ConfigError } from "../config";
 import { getStore } from "../store";
 import { getBrowserAdapter } from "../browser";
 import { BrowserGoneError } from "../browser/adapter";
 import { checkUrlSyntax, hostResolvesPublic, redactUrl, normalizeUrlInput } from "../security/urls";
-import type { Page } from "playwright-core";
 import { callRuntime } from "../runtime/bridge";
 import { runAgent, type RunEvent, type RunSummary } from "../agent/loop";
 import { getProvider } from "../agent/providers";
@@ -49,6 +49,8 @@ export interface PublicSession {
   importedRecipe: string | null;
   savedRecipe: string | null;
   modelMode: "parley" | "mock" | "unconfigured";
+  /** Set when the page changed document since the last check (navigation, reload, blocked link). */
+  notice?: string;
 }
 
 const K = {
@@ -89,7 +91,7 @@ async function toPublic(s: SessionRecord): Promise<PublicSession> {
   };
 }
 
-function guardEnabled() {
+export function guardEnabled() {
   if (getConfig().disabled) throw new HttpError(503, "disabled", "The service is temporarily disabled by the operator.");
 }
 
@@ -119,7 +121,7 @@ export async function loadOwned(id: string, ownerId: string): Promise<SessionRec
   return s;
 }
 
-async function save(s: SessionRecord) {
+export async function save(s: SessionRecord) {
   const remaining = Math.max(5, Math.ceil((Date.parse(s.expiresAt) - Date.now()) / 1000));
   if (s.transactions.length > 30) s.transactions = s.transactions.slice(-30);
   if (s.runs.length > 10) s.runs = s.runs.slice(-10);
@@ -192,8 +194,93 @@ export async function createSession(ownerId: string, ipHash: string, rawUrl: str
   return toPublic(s);
 }
 
-export async function getPublic(id: string, ownerId: string) {
-  return toPublic(await loadOwned(id, ownerId));
+/**
+ * Reconcile the stored session with the live page. With the live view, the person can follow links,
+ * submit search forms or reload. Policy:
+ * - the page is on a private-network address (or shows a browser error page): reload the last URL;
+ * - a new document replaced the one the agent edited: those edits are gone, so mark them undone;
+ * - the URL changed (including same-document history changes): record the new URL and title.
+ * Saves and returns a notice for the person when something they should know about happened.
+ * Call only while holding the session lock.
+ */
+export async function syncDocument(s: SessionRecord, page: Page): Promise<{ changed: boolean; notice?: string }> {
+  const cur = page.url();
+  const chk = checkUrlSyntax(cur);
+  const hadEdits = s.transactions.some((t) => !t.undone && t.stepIds.length > 0);
+  if (!chk.ok || cur.startsWith("chrome-error:")) {
+    await page.goto(s.url, { waitUntil: "domcontentloaded", timeout: 20_000 });
+    for (const t of s.transactions) t.undone = true;
+    await save(s);
+    return { changed: true, notice: `That page could not be opened (private-network address or load error), so the previous page was reloaded.${hadEdits ? " Earlier edits were discarded." : ""}` };
+  }
+  const shown = cur.slice(0, 2048);
+  let runtimePresent = true;
+  if (hadEdits) {
+    try {
+      runtimePresent = (await page.evaluate(`typeof window[${JSON.stringify(s.runtimeKey)}] !== "undefined"`)) === true;
+    } catch {
+      return { changed: false }; // mid-navigation: decide on the next check
+    }
+  }
+  const docChanged = hadEdits && !runtimePresent;
+  const moved = shown !== s.url;
+  if (!docChanged && !moved) {
+    // the title may arrive after the navigation was first recorded
+    const t = (await page.title().catch(() => "")).slice(0, 200);
+    if (t && t !== s.title) {
+      s.title = t;
+      await save(s);
+      return { changed: true };
+    }
+    return { changed: false };
+  }
+  if (docChanged) for (const t of s.transactions) t.undone = true;
+  s.url = shown;
+  s.fixture = chk.fixture;
+  if (moved) s.title = (await page.title().catch(() => s.title)).slice(0, 200);
+  await save(s);
+  if (!docChanged) return { changed: true };
+  return { changed: true, notice: moved ? `Now on ${shown}. Edits made on the previous page were discarded.` : "The page reloaded. Earlier edits were discarded." };
+}
+
+/** Sliding expiry for active sessions, capped at three TTLs after creation. Caller saves. */
+export async function touchSession(s: SessionRecord) {
+  const t = ttl() * 1000;
+  const next = Math.min(Date.parse(s.createdAt) + 3 * t, Date.now() + t);
+  if (next > Date.parse(s.expiresAt)) {
+    s.expiresAt = new Date(next).toISOString();
+    await getStore().set(K.ownerSession(s.ownerId), s.id, Math.ceil((next - Date.now()) / 1000));
+  }
+}
+
+/** Reload the session record (fresh copy) while holding its lock. */
+export async function reload(s: SessionRecord): Promise<SessionRecord> {
+  return (await getStore().get<SessionRecord>(K.session(s.id))) ?? s;
+}
+
+export async function getPublic(id: string, ownerId: string): Promise<PublicSession> {
+  let s = await loadOwned(id, ownerId);
+  let notice: string | undefined;
+  try {
+    notice = await withLock(
+      id,
+      async () => {
+        s = await reload(s);
+        const adapter = await getBrowserAdapter();
+        return (await adapter.withPage(s.handle, (page) => syncDocument(s, page))).notice;
+      },
+      30,
+      1500,
+    );
+  } catch (e) {
+    if (e instanceof BrowserGoneError) {
+      await destroy(s);
+      throw new HttpError(410, "expired", "Browser session ended");
+    }
+    // busy (an agent run holds the lock) or a page error: report the stored state
+  }
+  const pub = await toPublic(s);
+  return notice ? { ...pub, notice } : pub;
 }
 
 export async function screenshot(id: string, ownerId: string): Promise<Uint8Array> {
@@ -201,8 +288,8 @@ export async function screenshot(id: string, ownerId: string): Promise<Uint8Arra
   const adapter = await getBrowserAdapter();
   try {
     return await adapter.withPage(s.handle, async (page) => {
-      const h = await page.evaluate("Math.min(document.documentElement.scrollHeight, 6000)").catch(() => 900) as number;
-      return new Uint8Array(await page.screenshot({ type: "jpeg", quality: 70, fullPage: true, clip: { x: 0, y: 0, width: 1280, height: Math.max(400, h) }, animations: "disabled", timeout: 15_000 }));
+      // viewport only: matches the live frames, so input coordinates map the same way
+      return new Uint8Array(await page.screenshot({ type: "jpeg", quality: 70, animations: "disabled", timeout: 15_000 }));
     });
   } catch (e) {
     if (e instanceof BrowserGoneError) {
@@ -213,10 +300,17 @@ export async function screenshot(id: string, ownerId: string): Promise<Uint8Arra
   }
 }
 
-async function withLock<T>(id: string, fn: () => Promise<T>, holdSec: number): Promise<T> {
+/** Per-session mutation lock. waitMs > 0 retries briefly instead of failing at once. */
+export async function withLock<T>(id: string, fn: () => Promise<T>, holdSec: number, waitMs = 0): Promise<T> {
   const kv = getStore();
   const token = randomBytes(8).toString("hex");
-  if (!(await kv.setNX(K.lock(id), token, holdSec))) throw new HttpError(409, "busy", "Another change is in progress for this session. Wait for it to finish.");
+  const deadline = Date.now() + waitMs;
+  let got = await kv.setNX(K.lock(id), token, holdSec);
+  while (!got && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50));
+    got = await kv.setNX(K.lock(id), token, holdSec);
+  }
+  if (!got) throw new HttpError(409, "busy", "Another change is in progress for this session. Wait for it to finish.");
   try {
     return await fn();
   } finally {
@@ -269,11 +363,10 @@ export async function executeRun(prep: Awaited<ReturnType<typeof prepareRun>>, i
       let pageNow: { url: string; title: string } | null = null;
       try {
         summary = await adapter.withPage(s.handle, async (page) => {
-          // A blocked/failed load leaves Chromium's error page: go back to the last known URL.
-          if (page.url().startsWith("chrome-error:")) {
-            await page.goto(s.url, { waitUntil: "domcontentloaded", timeout: 20_000 }).catch(() => {});
-            for (const t of s.transactions) t.undone = true;
-          }
+          // The person (live view) or page script may have navigated or reloaded since the last check.
+          // Reconcile first; edits lost with an old document are reported, not pretended.
+          const sync = await syncDocument(await reload(s), page);
+          if (sync.notice) emit({ type: "model", at: Date.now(), round: 0, text: sync.notice, toolCalls: [] });
           const out = await runAgent({ page, runtimeKey: s.runtimeKey, txId, instruction, recipeHints: chosen.map(recipeHint), provider, limits: L, emit, signal, state });
           pageNow = { url: page.url(), title: await page.title().catch(() => "") };
           return out;
@@ -288,7 +381,7 @@ export async function executeRun(prep: Awaited<ReturnType<typeof prepareRun>>, i
       const fresh = (await getStore().get<SessionRecord>(K.session(s.id))) ?? s;
       if (state.navigated) for (const t of fresh.transactions) t.undone = true;
       if (pageNow) applyPage(fresh, pageNow);
-      touch(fresh);
+      await touchSession(fresh);
       fresh.transactions.push({ id: txId, runId, instruction: instruction.slice(0, 300), status: summary.status, stepIds: summary.steps.map((x) => x.stepId), createdAt: new Date().toISOString(), undone: false });
       const run: ExportRun = {
         runId, at: new Date().toISOString(), instruction: instruction.slice(0, 600), status: summary.status, message: summary.message, model: summary.model, isMock: summary.isMock,
@@ -307,13 +400,15 @@ export async function executeRun(prep: Awaited<ReturnType<typeof prepareRun>>, i
 }
 
 export async function undoLatest(id: string, ownerId: string) {
-  const s = await loadOwned(id, ownerId);
+  let s = await loadOwned(id, ownerId);
   return withLock(
     id,
     async () => {
-      const tx = [...s.transactions].reverse().find((t) => !t.undone && t.stepIds.length);
-      if (!tx) throw new HttpError(400, "nothing_to_undo", "Nothing to undo");
+      s = await reload(s);
       const adapter = await getBrowserAdapter();
+      const sync = await adapter.withPage(s.handle, (page) => syncDocument(s, page));
+      const tx = [...s.transactions].reverse().find((t) => !t.undone && t.stepIds.length);
+      if (!tx) throw new HttpError(400, "nothing_to_undo", sync.notice ? `Nothing to undo. ${sync.notice}` : "Nothing to undo");
       const r = await adapter.withPage(s.handle, (page) => callRuntime<{ stepId: string; ok: boolean; conflicts: string[] }[]>(page, s.runtimeKey, "undo_steps", { stepIds: tx.stepIds }));
       if (!r.ok) throw new HttpError(409, "undo_failed", `Undo failed (${r.error.code}). The page may have reloaded; use Reset.`);
       tx.undone = true;
@@ -351,10 +446,6 @@ export async function importRecipe(id: string, ownerId: string, markdown: string
 function applyPage(s: SessionRecord, p: { url: string; title: string }) {
   if (p.url && !p.url.startsWith("chrome-error:")) s.url = p.url.slice(0, 2048);
   s.title = (p.title || s.title).slice(0, 200);
-}
-
-function touch(s: SessionRecord) {
-  s.expiresAt = new Date(Date.now() + ttl() * 1000).toISOString();
 }
 
 async function withSessionPage<T>(s: SessionRecord, fn: (page: Page) => Promise<T>): Promise<T> {
@@ -399,45 +490,11 @@ export async function navigateSession(id: string, ownerId: string, nav: NavActio
       });
       for (const t of s.transactions) t.undone = true; // the old document and its edits are gone
       applyPage(s, p);
-      touch(s);
+      await touchSession(s);
       await save(s);
       return toPublic(s);
     },
     40,
-  );
-}
-
-export type PageInput = { type: "click"; x: number; y: number } | { type: "scroll"; dy: number } | { type: "key"; key: string } | { type: "text"; text: string };
-
-/** Forward user input from the preview (coordinates are document pixels at 1280px width). */
-export async function inputSession(id: string, ownerId: string, input: PageInput): Promise<{ session: PublicSession; navigated: boolean }> {
-  const s = await loadOwned(id, ownerId);
-  return withLock(
-    id,
-    async () => {
-      const r = await withSessionPage(s, async (page) => {
-        const before = page.url();
-        if (input.type === "click") {
-          // instant: many sites set scroll-behavior:smooth, which would move the page under the click
-          await page.evaluate(`window.scrollTo({ left: 0, top: ${Math.max(0, Math.round(input.y) - 300)}, behavior: "instant" })`);
-          const sy = (await page.evaluate("window.scrollY")) as number;
-          await page.mouse.click(Math.round(input.x), Math.round(input.y - sy));
-        } else if (input.type === "scroll") await page.mouse.wheel(0, input.dy);
-        else if (input.type === "key") await page.keyboard.press(input.key);
-        else await page.keyboard.type(input.text);
-        await page.waitForTimeout(500);
-        await page.waitForLoadState("domcontentloaded", { timeout: 8_000 }).catch(() => {});
-        const navigated = page.url() !== before;
-        if (navigated) { await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {}); await page.waitForLoadState("networkidle", { timeout: 2_500 }).catch(() => {}); }
-        return { navigated, url: page.url(), title: await page.title().catch(() => "") };
-      });
-      if (r.navigated) for (const t of s.transactions) t.undone = true;
-      applyPage(s, r);
-      touch(s);
-      await save(s);
-      return { session: await toPublic(s), navigated: r.navigated };
-    },
-    30,
   );
 }
 

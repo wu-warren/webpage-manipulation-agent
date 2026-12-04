@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Live input test page</title>
+<style>
+  body { font: 16px/1.4 system-ui, sans-serif; margin: 24px; }
+  input, button { display: block; margin: 8px 0; font-size: 16px; width: 320px; height: 32px; }
+  form { margin: 12px 0; padding: 8px; border: 1px solid #ccc; width: 360px; }
+  a { display: inline-block; margin: 6px 12px 6px 0; }
+  .tall { height: 1600px; }
+</style>
+</head>
+<body>
+<h1>Live input test page</h1>
+<p id="clicks">clicks: 0</p>
+<button id="btn" type="button">Click me</button>
+<input id="name" type="text" aria-label="Your name">
+<input id="pw" type="password" aria-label="Password">
+<input id="cc" type="text" autocomplete="cc-number" aria-label="Card number">
+<form id="post-form" method="post" action="/dev/grocery-a.html">
+  <input id="msg" name="message" type="text" aria-label="Message">
+  <button id="send" type="submit">Send message</button>
+</form>
+<form id="search" role="search" action="/dev/catalog-a.html">
+  <input id="q" name="q" type="search" aria-label="Search">
+</form>
+<p>
+  <a id="link" href="https://fixtures.wma.invalid/dev/article-a.html">Read the article</a>
+  <a id="blank" href="https://fixtures.wma.invalid/dev/catalog-a.html" target="_blank">Catalog (new tab)</a>
+  <a id="outside" href="https://outside-allowlist.example.com/">Outside link</a>
+</p>
+<div class="tall">Scroll area</div>
+<script>
+  let n = 0;
+  document.getElementById("btn").addEventListener("click", () => {
+    n += 1;
+    document.getElementById("clicks").textContent = "clicks: " + n;
+  });
+  document.getElementById("post-form").addEventListener("submit", () => {
+    document.title = "submitted";
+  });
+</script>
+</body>
+</html>

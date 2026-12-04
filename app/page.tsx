@@ -31,7 +31,14 @@ function hostOf(u: string) {
   }
 }
 
-const SPECIAL_KEYS = new Set(["Enter", "Backspace", "Tab", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Delete", "Home", "End", "PageUp", "PageDown"]);
+type LiveEv = { t: "move" | "down" | "up" | "wheel" | "key"; x?: number; y?: number; button?: "left" | "middle" | "right"; dx?: number; dy?: number; key?: string };
+type LiveState = "connecting" | "live" | "fallback";
+// Keys forwarded besides single printable characters (must match lib/session/live.ts).
+const NAMED_KEYS = new Set(["Enter", "Tab", "Backspace", "Delete", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
+const MOVE_INTERVAL_MS = 100;
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+const clampDelta = (v: number) => Math.round(Math.min(4000, Math.max(-4000, v)));
+const buttonOf = (b: number): "left" | "middle" | "right" => (b === 1 ? "middle" : b === 2 ? "right" : "left");
 
 export default function Home() {
   const [cfg, setCfg] = useState<Cfg | null>(null);
@@ -50,8 +57,14 @@ export default function Home() {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const chatRef = useRef<HTMLDivElement | null>(null);
   const sessionRef = useRef<Session | null>(null);
-  const typeBuf = useRef<{ text: string; timer: ReturnType<typeof setTimeout> | null }>({ text: "", timer: null });
+  const frameRef = useRef<HTMLImageElement | null>(null);
+  const queue = useRef<LiveEv[]>([]);
+  const pumping = useRef<Promise<void> | null>(null);
+  const lastMove = useRef(0);
+  const runningRef = useRef(false);
+  const [live, setLive] = useState<{ sid: string; state: LiveState } | null>(null);
   sessionRef.current = session;
+  runningRef.current = running;
 
   const refreshShot = useCallback(async (id: string) => {
     const res = await fetch(`/api/session/${id}/screenshot`, { cache: "no-store" });
@@ -73,8 +86,7 @@ export default function Home() {
         const j = await api<{ session: Session }>("/api/session", { method: "POST", body: JSON.stringify({ url }) });
         setSession(j.session);
         setAddress(j.session.url);
-        await refreshShot(j.session.id);
-        viewportRef.current?.scrollTo(0, 0);
+        if (liveStateRef.current === "fallback") await refreshShot(j.session.id).catch(() => {});
       } catch (e) {
         setPageError((e as Error).message);
       } finally {
@@ -122,51 +134,148 @@ export default function Home() {
       const j = await api<{ session: Session }>(`/api/session/${s.id}/navigate`, { method: "POST", body: JSON.stringify(body) });
       setSession(j.session);
       setAddress(j.session.url);
-      await refreshShot(s.id);
-      viewportRef.current?.scrollTo(0, 0);
+      if (liveStateRef.current === "fallback") await refreshShot(s.id);
     });
     setLoading(null);
   }
 
-  async function sendInput(body: Record<string, unknown>) {
-    if (running) return;
-    setLoading("input");
-    await sessionAction(async (s) => {
-      const j = await api<{ session: Session; navigated: boolean }>(`/api/session/${s.id}/input`, { method: "POST", body: JSON.stringify(body) });
+  // ---- live view: viewport frames over Server-Sent Events; screenshots if unavailable ----
+  const sid = session?.id ?? null;
+  const liveState: LiveState = !sid ? "connecting" : live?.sid === sid ? live.state : "connecting";
+  const liveStateRef = useRef<LiveState>("connecting");
+  liveStateRef.current = liveState;
+
+  const syncSession = useCallback(async (id: string) => {
+    try {
+      const j = await api<{ session: Session }>(`/api/session/${id}`);
       setSession(j.session);
       setAddress(j.session.url);
-      await refreshShot(s.id);
-      if (j.navigated) viewportRef.current?.scrollTo(0, 0);
-    });
-    setLoading(null);
-  }
+    } catch (e) {
+      const st = (e as { status?: number }).status;
+      if (st === 404 || st === 410) setSession(null);
+    }
+  }, []);
 
-  function onPageClick(e: React.MouseEvent<HTMLImageElement>) {
-    const img = e.currentTarget;
-    const r = img.getBoundingClientRect();
-    const scale = img.naturalWidth / r.width;
-    void sendInput({ type: "click", x: (e.clientX - r.left) * scale, y: (e.clientY - r.top) * scale });
-    viewportRef.current?.focus();
-  }
+  useEffect(() => {
+    if (!sid) return;
+    const es = new EventSource(`/api/session/${sid}/live`);
+    let first = true;
+    const fallback = () => {
+      es.close();
+      setLive({ sid, state: "fallback" });
+      refreshShot(sid).catch(() => {});
+    };
+    es.addEventListener("frame", (e) => {
+      if (frameRef.current) frameRef.current.src = "data:image/jpeg;base64," + (e as MessageEvent<string>).data;
+      if (first) {
+        first = false;
+        setLive({ sid, state: "live" });
+      }
+    });
+    let navTimer: ReturnType<typeof setTimeout> | undefined;
+    es.addEventListener("nav", () => {
+      void syncSession(sid);
+      clearTimeout(navTimer);
+      navTimer = setTimeout(() => void syncSession(sid), 1500); // pick up the title once the page has loaded
+    });
+    es.addEventListener("end", (e) => {
+      let reason = "";
+      try {
+        reason = JSON.parse((e as MessageEvent<string>).data).reason;
+      } catch {
+        /* ignore */
+      }
+      if (reason === "expired" || reason === "browser_closed") {
+        es.close();
+        setSession(null);
+      } else fallback();
+    });
+    es.onerror = () => {
+      if (es.readyState === EventSource.CLOSED) fallback();
+    };
+    return () => {
+      clearTimeout(navTimer);
+      es.close();
+    };
+  }, [sid, refreshShot, syncSession]);
+
+  // Input is queued, coalesced (moves, wheel) and sent in order, one request at a time.
+  const pump = useCallback(
+    (id: string) => {
+      if (pumping.current) return pumping.current;
+      pumping.current = (async () => {
+        while (queue.current.length) {
+          const events = queue.current.splice(0, 60).map((e) => (e.t === "wheel" ? { ...e, dx: clampDelta(e.dx ?? 0), dy: clampDelta(e.dy ?? 0) } : e));
+          try {
+            const res = await fetch(`/api/session/${id}/input`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ events }) });
+            if (!res.ok) {
+              const j = await res.json().catch(() => ({}));
+              queue.current = [];
+              if (res.status === 404 || res.status === 410) setSession(null);
+              else setPageError(j?.error?.message ?? `Input failed (HTTP ${res.status})`);
+              break;
+            }
+          } catch {
+            queue.current = [];
+            break;
+          }
+        }
+        if (liveStateRef.current === "fallback") {
+          await new Promise((r) => setTimeout(r, 400));
+          await syncSession(id);
+          await refreshShot(id).catch(() => {});
+        }
+      })().finally(() => {
+        pumping.current = null;
+      });
+      return pumping.current;
+    },
+    [refreshShot, syncSession],
+  );
+
+  const enqueue = useCallback(
+    (ev: LiveEv) => {
+      const id = sessionRef.current?.id;
+      if (!id || runningRef.current) return;
+      const q = queue.current;
+      const last = q[q.length - 1];
+      if (ev.t === "move" && last?.t === "move") q[q.length - 1] = ev;
+      else if (ev.t === "wheel" && last?.t === "wheel") {
+        last.dx = (last.dx ?? 0) + (ev.dx ?? 0);
+        last.dy = (last.dy ?? 0) + (ev.dy ?? 0);
+      } else q.push(ev);
+      if (q.length > 200) q.splice(0, q.length - 200);
+      void pump(id);
+    },
+    [pump],
+  );
+
+  const point = (e: { clientX: number; clientY: number }) => {
+    const r = frameRef.current!.getBoundingClientRect();
+    return { x: clamp01((e.clientX - r.left) / r.width), y: clamp01((e.clientY - r.top) / r.height) };
+  };
+
+  // wheel needs a non-passive listener so the app itself does not scroll
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      const r = frameRef.current?.getBoundingClientRect();
+      if (!r || !r.width) return;
+      e.preventDefault();
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? r.height : 1;
+      const scale = 1280 / r.width; // the frame is scaled; scroll the page by what the person sees move
+      enqueue({ t: "wheel", ...point(e), dx: e.deltaX * unit * scale, dy: e.deltaY * unit * scale });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [enqueue]);
 
   function onPageKey(e: React.KeyboardEvent<HTMLDivElement>) {
     if (!session || running || e.metaKey || e.ctrlKey || e.altKey) return;
-    const buf = typeBuf.current;
-    const flush = () => {
-      if (buf.timer) clearTimeout(buf.timer);
-      buf.timer = null;
-      const text = buf.text;
-      buf.text = "";
-      return text ? sendInput({ type: "text", text }) : Promise.resolve();
-    };
-    if (e.key.length === 1) {
+    if (e.key.length === 1 || NAMED_KEYS.has(e.key)) {
       e.preventDefault();
-      buf.text += e.key;
-      if (buf.timer) clearTimeout(buf.timer);
-      buf.timer = setTimeout(() => void flush(), 450);
-    } else if (SPECIAL_KEYS.has(e.key) && !["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown"].includes(e.key)) {
-      e.preventDefault();
-      void flush().then(() => sendInput({ type: "key", key: e.key }));
+      enqueue({ t: "key", key: e.key });
     }
   }
 
@@ -222,7 +331,7 @@ export default function Home() {
       } catch {
         /* expired */
       }
-      await refreshShot(s.id).catch(() => {});
+      if (liveStateRef.current === "fallback") await refreshShot(s.id).catch(() => {});
     }
   }
 
@@ -232,7 +341,7 @@ export default function Home() {
       const j = await api<{ ok: boolean; conflicts: string[]; instruction: string; session: Session }>(`/api/session/${s.id}/undo`, { method: "POST" });
       setSession(j.session);
       setTurns((t) => [...t, { id: rid(), instruction: "", events: [], note: `Undid "${j.instruction}"${j.conflicts.length ? ` (conflicts: ${j.conflicts.join("; ")})` : ""}` }]);
-      await refreshShot(s.id);
+      if (liveStateRef.current === "fallback") await refreshShot(s.id);
     });
     setLoading(null);
   }
@@ -288,9 +397,35 @@ export default function Home() {
               <button className="link" onClick={() => setPageError(null)}>dismiss</button>
             </div>
           )}
-          {shot ? (
-            // eslint-disable-next-line @next/next/no-img-element -- blob: URL of the remote browser screenshot
-            <img src={shot} alt={session?.title ?? "Page"} onClick={onPageClick} className={busy || running ? "dim" : ""} draggable={false} />
+          {session ? (
+            <div
+              className="frame-wrap"
+              onMouseDown={(e) => {
+                if (!frameRef.current || e.target !== frameRef.current) return;
+                e.preventDefault();
+                viewportRef.current?.focus();
+                enqueue({ t: "down", ...point(e), button: buttonOf(e.button) });
+              }}
+              onMouseUp={(e) => frameRef.current && e.target === frameRef.current && enqueue({ t: "up", ...point(e), button: buttonOf(e.button) })}
+              onMouseMove={(e) => {
+                const t = Date.now();
+                if (liveState !== "live" || !frameRef.current || t - lastMove.current < MOVE_INTERVAL_MS) return;
+                lastMove.current = t;
+                enqueue({ t: "move", ...point(e) });
+              }}
+              onContextMenu={(e) => e.preventDefault()}
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element -- live frames (data: URLs) or a screenshot blob */}
+              <img
+                ref={frameRef}
+                src={liveState === "fallback" ? (shot ?? undefined) : undefined}
+                alt={session.title || "Page"}
+                className={busy || running ? "dim" : ""}
+                draggable={false}
+                style={{ display: liveState === "live" || (liveState === "fallback" && shot) ? "block" : "none" }}
+              />
+              {liveState === "connecting" && <div className="empty">Connecting to the page…</div>}
+            </div>
           ) : (
             <div className="empty">{loading === "open" ? "Loading…" : "Enter a URL above."}</div>
           )}

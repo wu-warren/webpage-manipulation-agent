@@ -36,7 +36,21 @@ export async function decide(rawUrl: string, isNav: boolean, opts: GuardOptions)
   return { allow: true };
 }
 
+/**
+ * Runs in every document before page scripts: links with target=_blank open in the same tab, because the
+ * view shows a single tab. Forms submit normally (GET and POST), like in a regular browser.
+ */
+export const FORM_GUARD_SCRIPT = `(() => {
+  if (window.__wmaTabGuard) return;
+  Object.defineProperty(window, "__wmaTabGuard", { value: true });
+  document.addEventListener("click", (e) => {
+    const a = e.target instanceof Element ? e.target.closest("a[target]") : null;
+    if (a && a.target !== "_self") a.target = "_self";
+  }, true);
+})();`;
+
 export async function installGuard(context: BrowserContext, opts: GuardOptions, stats: GuardStats) {
+  await context.addInitScript({ content: FORM_GUARD_SCRIPT });
   await context.route("**/*", async (route) => {
     const req = route.request();
     const isNav = req.isNavigationRequest();

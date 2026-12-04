@@ -34,8 +34,11 @@ const Assertion = z.discriminatedUnion("type", [
 ]);
 export type AssertionT = z.infer<typeof Assertion>;
 
+/** Dataset field: one named in extract_records, or a built-in (_text = item's visible text, _link = its main link). */
+const FieldName = z.string().regex(/^(?:[a-z][a-z0-9_]{0,23}|_text|_link)$/);
+
 const Where = z.object({
-  field: z.string().regex(/^[a-z][a-z0-9_]{0,23}$/),
+  field: FieldName,
   op: z.enum(["contains", "not_contains", "equals", "lt", "lte", "gt", "gte"]),
   value: z.union([z.string().max(60), z.number()]),
 });
@@ -149,7 +152,7 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   find_elements: "Search visible elements by text or attribute/class tokens (e.g. 'newsletter', 'sponsored'). Returns refs with evidence; `landmark` notes if an element is/contains main content, navigation, forms or the h1.",
   inspect_element: "Details for one ref: safe attributes, allowlisted computed style, children, ancestors, contrast.",
   find_repeated_groups: "Find repeated sibling structures (product cards, list rows, course entries). Returns groupRef, itemRefs, field coverage and samples.",
-  extract_records: "Extract typed fields from every item of a group into a server-side dataset. kinds: title, price, quantity, link, code, text/number (with hint, e.g. 'units', 'credits', 'schedule'). Missing values stay null.",
+  extract_records: "Extract typed fields from every item of a group into a server-side dataset. kinds: title, price, quantity, link, code, text/number (with hint = the page's label for the value, e.g. 'units', 'credits', 'meets', 'tag'). Missing values stay null; check missingByField before using a field. Every dataset also has built-in fields _text (the item's visible text, for keyword filters) and _link (its main link, added to tables automatically).",
   calculate_unit_prices: "Deterministically compute unit prices from a dataset (price/quantity fields). Incompatible units, ranges, missing and ambiguous values are reported unrankable, never guessed.",
   compare_unit_prices:
     "One-shot unit-price comparison for a product group: extracts title/price/quantity/link, computes unit prices deterministically, adds computed labels (or a comparison table) and optionally sorts best value first — all verified. Preferred over calling the individual steps.",
@@ -174,9 +177,9 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   go_forward: "Browser Forward.",
   reload: "Reload the page (discards edits).",
   wait: "Wait for the page (animations, lazy loading, client rendering).",
-  reorder_group: "Reorder the actual items of a group (keeps original nodes). Use calcId to sort by unit price (unrankable items go last) or datasetId+sortBy for a field.",
-  filter_group: "Show only matching items of a group, hiding others reversibly. Use datasetId+where for data-driven filters.",
-  render_table: "Insert an agent-generated table built from a dataset (safe text + validated links) before/after an anchor. Optional sort, filter and unit-price column.",
+  reorder_group: "Reorder the actual items of a group (keeps original nodes). Use calcId to sort by unit price (unrankable items go last) or datasetId+sortBy for a field. Refused if the sort field could not be read for most items: re-extract it first.",
+  filter_group: "Show only matching items of a group, hiding others reversibly. Use datasetId+where for data-driven filters; for a word that appears on the items (e.g. a 'vegetarian' tag) use where {field:'_text', op:'contains'}.",
+  render_table: "Insert an agent-generated table built from a dataset (safe text + validated links) before/after an anchor. Optional sort, filter and unit-price column. Item links are carried over automatically. Refused if a column is unknown for every row or the sort field is unread for most rows: re-extract with a better hint, or leave the column out and say so.",
   verify: "Independently re-check the live DOM: hidden/visible, removed, style, text_count, labels_present, sorted_by_unit_price, source_unchanged, table_rows, protected_visible.",
   undo_last_step: "Revert the most recent change made in this run (use when a result is wrong).",
   finish: "End the run. outcome=done after the change is made; needs_clarification to ask ONE question; cannot_do only if it is technically impossible.",

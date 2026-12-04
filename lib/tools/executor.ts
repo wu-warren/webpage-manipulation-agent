@@ -6,6 +6,7 @@ import { callRuntime } from "../runtime/bridge";
 import { TOOL_SCHEMAS, MUTATING, UNJOURNALED, type ToolName, type AssertionT, type WhereT } from "./schemas";
 import { checkUrlSyntax, normalizeUrlInput } from "../security/urls";
 import { calculateUnitPrices, parsePrice, parseQuantity, type TargetUnit } from "./units";
+import { styleMatches } from "./style-match";
 
 export interface ToolResult { ok: boolean; data?: unknown; error?: { code: string; message: string }; warnings?: string[] }
 
@@ -79,6 +80,16 @@ export function matchesWhere(value: string | null, w: WhereT): boolean {
   return w.op === "lt" ? n < t : w.op === "lte" ? n <= t : w.op === "gt" ? n > t : n >= t;
 }
 
+const BUILTIN_FIELDS = new Set(["_text", "_link"]);
+const hasField = (ds: Dataset, name: string) => BUILTIN_FIELDS.has(name) || ds.fields.some((f) => f.name === name);
+
+/** A sort/table field that could not be read for most items is not data: refuse instead of "verifying" nothing. */
+function unreadField(records: Dataset["records"], field: string): string | null {
+  const missing = records.filter((r) => r.values[field] == null).length;
+  if (records.length === 0 || missing * 2 <= records.length) return null;
+  return `Field "${field}" could not be read for ${missing} of ${records.length} items, so it cannot be used. Re-run extract_records with a hint that matches the label printed next to the value on the page (or kind "quantity"/"number"), or tell the user it is not shown.`;
+}
+
 function sortRecords(records: Dataset["records"], field: string, dir: "asc" | "desc", numericSort?: boolean) {
   const withIdx = records.map((r, i) => ({ r, i }));
   const isNum = numericSort ?? records.filter((r) => numeric(r.values[field] ?? null) !== null).length >= records.length / 2;
@@ -146,9 +157,11 @@ export class ToolExecutor {
         this.state.datasets.set(ds.id, ds);
         const missing: Record<string, number> = {};
         for (const f of a.fields) missing[f.name] = ds.records.filter((x) => x.values[f.name] == null).length;
+        // Built-in _text/_link stay server-side (they are long and would cost tokens on every record).
+        const shown = ds.records.slice(0, 40).map((x) => ({ ...x, values: Object.fromEntries(Object.entries(x.values).filter(([k]) => !BUILTIN_FIELDS.has(k))) }));
         return {
           ok: true,
-          data: { datasetId: ds.id, recordCount: ds.records.length, missingByField: missing, records: ds.records.slice(0, 40), truncatedForDisplay: ds.records.length > 40 },
+          data: { datasetId: ds.id, recordCount: ds.records.length, missingByField: missing, records: shown, truncatedForDisplay: ds.records.length > 40 },
           warnings: r.data.warnings,
         };
       }
@@ -240,6 +253,7 @@ export class ToolExecutor {
           items = a.items.map((i: { ref: string; text: string }) => ({ ref: i.ref, text: i.text }));
           checks = [];
         }
+        const baseline = await this.snapshotFps(items.map((i) => i.ref));
         const r = await this.rt<{ stepId: string }>("add_labels", { items, txId: tx });
         if (!r.ok) return r;
         return this.autoVerify(name, r.data.stepId, `added ${items.length} label(s)`, checks);
@@ -259,7 +273,9 @@ export class ToolExecutor {
           const ds = this.state.datasets.get(a.datasetId);
           if (!ds) return err("unknown_dataset", "Unknown datasetId");
           if (ds.groupRef !== a.groupRef) return err("invalid_args", "datasetId belongs to a different group");
-          if (!ds.fields.some((f) => f.name === a.sortBy)) return err("invalid_args", `unknown field ${a.sortBy}`);
+          if (!hasField(ds, a.sortBy)) return err("invalid_args", `unknown field ${a.sortBy}`);
+          const unread = unreadField(ds.records, a.sortBy);
+          if (unread) return err("field_unread", unread);
           ordered = sortRecords(ds.records, a.sortBy, a.direction, a.numeric).map((r) => r.ref);
         }
         const r = await this.rt<{ stepId: string }>("reorder_group", { groupRef: a.groupRef, orderedRefs: ordered, txId: tx });
@@ -275,7 +291,7 @@ export class ToolExecutor {
           const ds = this.state.datasets.get(a.datasetId);
           if (!ds) return err("unknown_dataset", "Unknown datasetId");
           if (ds.groupRef !== a.groupRef) return err("invalid_args", "datasetId belongs to a different group");
-          if (!ds.fields.some((f) => f.name === a.where.field)) return err("invalid_args", `unknown field ${a.where.field}`);
+          if (!hasField(ds, a.where.field)) return err("invalid_args", `unknown field ${a.where.field}`);
           visible = ds.records.filter((r) => matchesWhere(r.values[a.where.field] ?? null, a.where)).map((r) => r.ref);
           const unknown = ds.records.filter((r) => r.values[a.where.field] == null).length;
           if (visible.length === 0) return err("empty_filter", `No items match; nothing hidden. (${unknown} item(s) have unknown ${a.where.field})`);
@@ -289,7 +305,15 @@ export class ToolExecutor {
       case "render_table": {
         const ds = this.state.datasets.get(a.datasetId);
         if (!ds) return err("unknown_dataset", "Unknown datasetId");
-        for (const c of a.columns) if (!ds.fields.some((f) => f.name === c.field) && c.field !== "unit_price") return err("invalid_args", `unknown field ${c.field}`);
+        for (const c of a.columns) if (!hasField(ds, c.field) && c.field !== "unit_price") return err("invalid_args", `unknown field ${c.field}`);
+        if (a.sortBy && !hasField(ds, a.sortBy.field)) return err("invalid_args", `unknown field ${a.sortBy.field}`);
+        if (a.where && !hasField(ds, a.where.field)) return err("invalid_args", `unknown field ${a.where.field}`);
+        const emptyCol = a.columns.find((c: { field: string }) => c.field !== "unit_price" && ds.records.length > 0 && ds.records.every((r) => r.values[c.field] == null));
+        if (emptyCol) return err("column_unread", `Column "${emptyCol.field}" is unknown for every row. Re-run extract_records with a hint that matches the page's label for it (e.g. the word next to the value), or leave the column out and tell the user it is not shown.`);
+        if (a.sortBy) {
+          const unread = unreadField(ds.records, a.sortBy.field);
+          if (unread) return err("field_unread", unread);
+        }
         let recs = ds.records.slice();
         if (a.where) recs = recs.filter((r) => matchesWhere(r.values[a.where.field] ?? null, a.where));
         const calc = a.calcId ? this.state.calcs.get(a.calcId) : undefined;
@@ -298,8 +322,11 @@ export class ToolExecutor {
           const rank = new Map(calc.result.rankedRefs.map((ref, i) => [ref, i]));
           recs.sort((x, y) => (rank.get(x.ref) ?? 1e9) - (rank.get(y.ref) ?? 1e9) || x.index - y.index);
         } else if (a.sortBy) recs = sortRecords(recs, a.sortBy.field, a.sortBy.direction, a.sortBy.numeric);
-        const linkField = ds.fields.find((f) => f.kind === "link")?.name;
+        const linkField = ds.fields.find((f) => f.kind === "link")?.name ?? "_link";
         const columns = a.columns.map((c: { field: string; label: string }) => ({ key: c.field, label: c.label }));
+        // Carry each item's link: on the title column, else the code column, else the first column.
+        const kindOf = (k: string) => ds.fields.find((f) => f.name === k)?.kind;
+        const linkCol = (columns.find((c: { key: string }) => kindOf(c.key) === "title") ?? columns.find((c: { key: string }) => kindOf(c.key) === "code") ?? columns.find((c: { key: string }) => kindOf(c.key) !== "link" && c.key !== "unit_price"))?.key;
         if (calc && !columns.some((c: { key: string }) => c.key === "unit_price")) columns.push({ key: "unit_price", label: `Unit price (per ${calc.result.target})` });
         const rows = recs.map((r) => {
           const row: Record<string, { text: string; href?: string } | null> = {};
@@ -310,9 +337,9 @@ export class ToolExecutor {
               continue;
             }
             const v = r.values[c.key];
-            const isTitle = ds.fields.find((f) => f.name === c.key)?.kind === "title";
-            const href = isTitle && linkField ? r.values[linkField] : ds.fields.find((f) => f.name === c.key)?.kind === "link" ? v : null;
-            row[c.key] = v == null ? null : href && /^https?:\/\//.test(href) ? { text: isTitle ? v : "link", href } : { text: v };
+            const isLinkCol = c.key === linkCol;
+            const href = isLinkCol ? r.values[linkField] : kindOf(c.key) === "link" || c.key === "_link" ? v : null;
+            row[c.key] = v == null ? null : href && /^https?:\/\//.test(href) ? { text: isLinkCol ? v : "link", href } : { text: v };
           }
           return row;
         });
@@ -541,6 +568,17 @@ export class ToolExecutor {
   }
 
   /** Run assertions; on any failure undo the step and return an error the model can repair from. */
+  /** Fingerprints of the given refs right now; unreadable refs are omitted (the check then falls back to the original). */
+  private async snapshotFps(refs: string[]): Promise<Record<string, string | null>> {
+    const o = await this.rt<any[]>("observe", { queries: refs.map((ref) => ({ type: "element", ref })) });
+    const out: Record<string, string | null> = {};
+    refs.forEach((ref, i) => {
+      const x = o.ok ? o.data[i] : null;
+      if (x?.ok && typeof x.fpNow === "string") out[ref] = x.fpNow;
+    });
+    return out;
+  }
+
   private async autoVerify(tool: ToolName, stepId: string, summary: string, checks: AssertionT[], extra?: unknown, order?: { groupRef: string; expectedOrder: string[] }, table?: { rows: Record<string, { text: string; href?: string } | null>[]; columns: string[] }): Promise<ToolResult> {
     const results = await this.runAssertions(checks, tool, order, table);
     const failed = results.filter((r) => !r.pass);
@@ -566,10 +604,10 @@ export class ToolExecutor {
           break;
         }
         case "style": {
-          const o = await this.rt<any[]>("observe", { queries: [{ type: "element", ref: c.ref, styles: [c.property] }] });
+          const o = await this.rt<any[]>("observe", { queries: [{ type: "element", ref: c.ref, styles: [c.property, "font-size"] }] });
           const actual = o.ok && o.data[0]?.ok ? String(o.data[0].style[c.property]) : null;
-          const norm = (s: string | null) => (s ?? "").replace(/\s+/g, "").replace(/"/g, "").toLowerCase();
-          push(`style(${c.ref}).${c.property}`, norm(actual) === norm(c.equals), c.equals, actual);
+          const fs = o.ok && o.data[0]?.ok ? parseFloat(String(o.data[0].style["font-size"])) : NaN;
+          push(`style(${c.ref}).${c.property}`, styleMatches(c.property, c.equals, actual, Number.isFinite(fs) ? fs : null), c.equals, actual);
           break;
         }
         case "text_count": {
@@ -648,7 +686,17 @@ export class ToolExecutor {
             const linksSame = ob?.ok && JSON.stringify(ob.linksNow) === JSON.stringify(ob.linksOriginal);
             push("source_unchanged(group text+links)", !!ob?.ok && ob.fpChanged === 0 && linksSame, "0 items changed, links identical", ob?.ok ? `${ob.fpChanged} changed, links ${linksSame ? "identical" : "differ"}` : ob?.error);
           } else {
-            const changed = o.data.filter((x: any) => !x.ok || x.fpNow !== x.fpOriginal).length;
+            // Internal checks may carry a pre-step baseline (not settable by the model: the
+            // zod schema strips unknown keys). Compare against it so earlier verified runs
+            // and the site's own dynamic updates don't fail a step that can't change text.
+            const baseline = (c as { baseline?: Record<string, string | null> }).baseline;
+            const refs = c.refs ?? [];
+            const changed = o.data.filter((x: any, i: number) => {
+              if (!x.ok) return true;
+              const ref = refs[i];
+              const want = baseline && ref !== undefined && ref in baseline ? baseline[ref] : x.fpOriginal;
+              return x.fpNow !== want;
+            }).length;
             push("source_unchanged(elements)", changed === 0, "original text and links unchanged", `${changed} changed`);
           }
           break;
