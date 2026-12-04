@@ -70,6 +70,21 @@ describe("recipe units: scaling", () => {
   });
 });
 
+describe("recipe units: method sentences and counts", () => {
+  it("uses each measure's own ingredient, not a later one in the sentence", () => {
+    expect(us("Put 100g plain flour, 2 large eggs, 300ml milk, 1 tbsp sunflower or vegetable oil and a pinch of salt into a bowl", 2)).toBe(
+      "Put 1 1/2 cups (100g ×2) plain flour, 4 large eggs, 2 1/2 cups (300ml ×2) milk, 2 tbsp sunflower or vegetable oil and a pinch of salt into a bowl",
+    );
+    expect(metric("Whisk 1 cup flour with 1 teaspoon salt")).toBe("Whisk 125 g (1 cup) flour with 6 g (1 teaspoon) salt");
+  });
+  it("scales counted ingredients but not times or sizes", () => {
+    expect(us("2 large eggs", 2)).toBe("4 large eggs");
+    expect(metric("3 eggs", 1.5)).toBe("4.5 eggs");
+    expect(us("Cook for 2 minutes until golden", 2)).toBeNull();
+    expect(metric("4 chicken breasts", 0.5)).toBe("2 chicken breasts");
+  });
+});
+
 describe("parseQuantity", () => {
   it("handles fractions, mixed numbers and unicode", () => {
     expect(parseQuantity("1 1/2")).toBe(1.5);

@@ -178,81 +178,117 @@ function convertTemps(line: string, to: RecipeSystem): { text: string; n: number
 }
 
 // ---------- main ----------
+// Counted items that scale with the recipe even without a unit ("2 large eggs").
+const COUNT_NOUN = /^\s+(?:(?:large|medium|small|whole|extra[- ]large|ripe|fresh)\s+)?(?:eggs?|egg (?:yolks?|whites?)|yolks?|cloves?|bananas?|lemons?|limes?|onions?|shallots?|potatoes|potato|tomatoes|tomato|apples?|carrots?|peppers?|sheets?|slices?|tortillas?)\b/i;
+const COUNT_RE = new RegExp(String.raw`(^|[^\w/.])(${QTY})(?=\s+[A-Za-z])`, "gu");
+
+/** The words that name the ingredient right after a measure: up to the next comma/semicolon/period/"and". */
+function ingredientContext(rest: string): string {
+  return rest.split(/[,;.\d½⅓⅔¼¾⅛]|\b(?:and|then|with|into|onto|over|until|before|after)\b/)[0]!.slice(0, 60);
+}
+
 export function convertRecipeLine(line: string, to: RecipeSystem, scale = 1): ConvertedLine {
   const original = line;
-  const m = line.match(MEASURE_RE);
-  let out = line;
   const notes: string[] = [];
-
-  if (m && m.index !== undefined) {
+  const re = new RegExp(MEASURE_RE.source, "gu");
+  let out = "";
+  let cursor = 0;
+  let measures = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(line))) {
     const [, lead = "", q1 = "", q2, unitText = ""] = m;
     const a = parseQuantity(q1);
     // "180 C" / "350 F" are oven temperatures, not cups (handled by convertTemps)
     const isTemp = /^[CF]$/.test(unitText) && (unitText === "F" || (a ?? 0) >= 100);
     const unit = isTemp ? null : lookupUnit(unitText.replace(/\.$/, "").trim());
     const b = q2 ? parseQuantity(q2) : null;
-    if (unit && a !== null && (q2 === undefined || b !== null)) {
-      const start = m.index + lead.length;
-      const end = m.index + m[0].length;
-      let rest = line.slice(end);
-      // US blogs often give the author's own metric amount: "3/4 cup (150g/12 Tbsp) butter".
-      // Prefer it over a density estimate, and drop that parenthetical so it isn't duplicated.
-      const given = rest.match(/^\s*\((\d+(?:\.\d+)?)\s?(g|grams|ml)\b[^)]*\)/i);
-      const givenMetric = to === "metric" && given ? { v: Number(given[1]), unit: given[2]!.toLowerCase() === "ml" ? ("ml" as const) : ("g" as const) } : null;
-      if (givenMetric) rest = rest.slice(given![0].length);
-      const ing = findIngredient(rest);
-      const isMetric = METRIC_UNITS.test(unitText.toLowerCase());
-      const alreadyTarget = (to === "metric") === isMetric;
-      const convertOne = (qty: number): string | null => {
-        const base = qty * scale * unit.factor; // ml or g
-        if (to === "metric") {
-          if (givenMetric && b === null) return `${trim(givenMetric.v * scale, 1)} ${givenMetric.unit}`;
-          if (unit.kind === "mass") return fmtMetric(base, "g");
-          // volume -> grams for dry ingredients, ml for liquids/unknown
-          if (ing && !ing.liquid) return fmtMetric(base * ing.gPerMl, "g");
-          return fmtMetric(base, "ml");
-        }
-        // to US
-        if (unit.kind === "volume") return fmtUsVolume(base);
-        if (!isMetric) return fmtUsMass(base); // already oz/lb (scaling only): keep weight
-        if (ing && !ing.liquid && ing.gPerMl > 0) {
-          // weighed dry ingredient: US cooks use cups/spoons for small/medium amounts
-          const ml = base / ing.gPerMl;
-          if (ml <= 236.59 * 4) return fmtUsVolume(ml);
-        }
-        if (ing && ing.liquid) return fmtUsVolume(base / ing.gPerMl);
-        return fmtUsMass(base);
-      };
-      if (alreadyTarget && scale === 1) {
-        notes.push("already in target units");
-      } else {
-        const c1 = convertOne(a);
-        const c2 = b !== null ? convertOne(b) : null;
-        if (c1) {
-          const measure = c2 ? `${c1.replace(/ [a-z]+$/, "")}–${c2}` : c1;
-          const origMeasure = line.slice(start, end).trim();
-          const keepOriginal = !alreadyTarget;
-          out = line.slice(0, start) + measure + (keepOriginal ? ` (${origMeasure}${scale !== 1 ? ` ×${trim(scale, 2)}` : ""})` : "") + rest;
-          notes.push(
-            alreadyTarget
-              ? `scaled ×${trim(scale, 2)}`
-              : givenMetric
-                ? "used the recipe's own metric amount"
-                : to === "metric" && unit.kind === "volume"
-                ? ing && !ing.liquid
-                  ? `${ing.name} is weighed: volume -> grams at ${ing.gPerMl} g/ml`
-                  : ing
-                    ? `${ing.name} is a liquid: kept as volume (ml)`
-                    : "unknown ingredient: kept as volume (ml)"
-                : `${unit.kind} converted`,
-          );
-        }
-      }
-    } else if (!unit && !isTemp) {
-      notes.push(`no convertible unit (${unitText})`);
+    if (!unit || a === null || (q2 !== undefined && b === null)) {
+      if (!unit && !isTemp && measures === 0 && !COUNT_NOUN.test(line.slice(m.index + lead.length + q1.length))) notes.push(`no convertible unit (${unitText})`);
+      re.lastIndex = m.index + lead.length + q1.length; // let later numbers in the sentence match
+      continue;
     }
-  } else {
-    notes.push("no measurement found");
+    const start = m.index + lead.length;
+    let end = m.index + m[0].length;
+    let rest = line.slice(end);
+    // US blogs often give the author's own metric amount: "3/4 cup (150g/12 Tbsp) butter".
+    // Prefer it over a density estimate, and drop that parenthetical so it isn't duplicated.
+    const given = rest.match(/^\s*\((\d+(?:\.\d+)?)\s?(g|grams|ml)\b[^)]*\)/i);
+    const givenMetric = to === "metric" && given ? { v: Number(given[1]), unit: given[2]!.toLowerCase() === "ml" ? ("ml" as const) : ("g" as const) } : null;
+    if (givenMetric) {
+      end += given![0].length;
+      rest = rest.slice(given![0].length);
+    }
+    const ing = findIngredient(ingredientContext(rest));
+    const isMetric = METRIC_UNITS.test(unitText.toLowerCase());
+    const alreadyTarget = (to === "metric") === isMetric;
+    if (alreadyTarget && scale === 1) {
+      if (measures === 0) notes.push("already in target units");
+      continue;
+    }
+    const convertOne = (qty: number): string => {
+      const base = qty * scale * unit.factor; // ml or g
+      if (to === "metric") {
+        if (givenMetric && b === null) return `${trim(givenMetric.v * scale, 1)} ${givenMetric.unit}`;
+        if (unit.kind === "mass") return fmtMetric(base, "g");
+        // volume -> grams for dry ingredients, ml for liquids/unknown
+        if (ing && !ing.liquid) return fmtMetric(base * ing.gPerMl, "g");
+        return fmtMetric(base, "ml");
+      }
+      // to US
+      if (unit.kind === "volume") return fmtUsVolume(base);
+      if (!isMetric) return fmtUsMass(base); // already oz/lb (scaling only): keep weight
+      if (ing && !ing.liquid && ing.gPerMl > 0) {
+        // weighed dry ingredient: US cooks use cups/spoons for small/medium amounts
+        const ml = base / ing.gPerMl;
+        if (ml <= 236.59 * 4) return fmtUsVolume(ml);
+      }
+      if (ing && ing.liquid) return fmtUsVolume(base / ing.gPerMl);
+      return fmtUsMass(base);
+    };
+    const c1 = convertOne(a);
+    const c2 = b !== null ? convertOne(b) : null;
+    const measure = c2 ? `${c1.replace(/ [a-z]+$/, "")}–${c2}` : c1;
+    const origMeasure = line.slice(start, m.index + m[0].length).trim();
+    const keepOriginal = !alreadyTarget;
+    out += line.slice(cursor, start) + measure + (keepOriginal ? ` (${origMeasure}${scale !== 1 ? ` ×${trim(scale, 2)}` : ""})` : "");
+    cursor = end;
+    re.lastIndex = end;
+    measures++;
+    notes.push(
+      alreadyTarget
+        ? `scaled ×${trim(scale, 2)}`
+        : givenMetric
+          ? "used the recipe's own metric amount"
+          : to === "metric" && unit.kind === "volume"
+            ? ing && !ing.liquid
+              ? `${ing.name} is weighed: volume -> grams at ${ing.gPerMl} g/ml`
+              : ing
+                ? `${ing.name} is a liquid: kept as volume (ml)`
+                : "unknown ingredient: kept as volume (ml)"
+            : `${unit.kind} converted`,
+    );
+  }
+  out += line.slice(cursor);
+  if (measures === 0 && notes.length === 0) notes.push("no measurement found");
+
+  // scale counted items ("2 large eggs" -> "4 large eggs"). Runs on the converted text: numbers inside
+  // converted measures are followed by a unit or "×", so they never qualify.
+  if (scale !== 1) {
+    let counted = 0;
+    out = out.replace(COUNT_RE, (whole, lead: string, q: string, offset: number, full: string) => {
+      const at = offset + lead.length;
+      const after = full.slice(at + q.length);
+      const nextWord = (after.match(/^\s+([A-Za-z.]+)/)?.[1] ?? "").replace(/\.$/, "");
+      if (lookupUnit(nextWord)) return whole;
+      const atStart = full.slice(0, at).trim() === "";
+      const isTime = /^\s*(?:min|mins|minutes?|hours?|hrs?|secs?|seconds?|days?|weeks?|inch|inches|cm|mm|degrees?)\b/i.test(after);
+      if (isTime || !(COUNT_NOUN.test(after) || atStart)) return whole;
+      const n = parseQuantity(q);
+      if (n === null) return whole;
+      counted++;
+      return lead + trim(Math.round(n * scale * 4) / 4, 2);
+    });
+    if (counted) notes.push(`${counted} count(s) scaled`);
   }
 
   const t = convertTemps(out, to);
