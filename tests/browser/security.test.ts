@@ -74,3 +74,29 @@ describe("server-mode resource bounds", () => {
     await expect(a.withPage(handle, async () => 1)).rejects.toThrow(/ended/);
   });
 });
+
+describe("address-bar search page (Brave API, mocked)", () => {
+  it("renders results inside the browser and links open the real site", async () => {
+    const { vi } = await import("vitest");
+    process.env.BRAVE_SEARCH_API_KEY = "test-key";
+    const real = globalThis.fetch;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (String(url).startsWith("https://api.search.brave.com/")) {
+        return new Response(JSON.stringify({ web: { results: [{ title: "Alan Turing - Wikipedia", url: "https://en.wikipedia.org/wiki/Alan_Turing", description: "English mathematician" }] }, query: { more_results_available: false } }));
+      }
+      return real(url, init);
+    });
+    try {
+      const { normalizeUrlInput } = await import("@/lib/security/urls");
+      const a = new LocalAdapter();
+      const { handle, title } = await a.open(normalizeUrlInput("alan turing"));
+      expect(title).toBe("alan turing - Search");
+      const links = await a.withPage(handle, (p) => p.$$eval("h3 a", (els) => els.map((e) => [e.textContent, e.getAttribute("href")])));
+      expect(links).toEqual([["Alan Turing - Wikipedia", "https://en.wikipedia.org/wiki/Alan_Turing"]]);
+      await a.close(handle);
+    } finally {
+      vi.unstubAllGlobals();
+      delete process.env.BRAVE_SEARCH_API_KEY;
+    }
+  });
+});

@@ -2,6 +2,7 @@
 // themselves; the browser adapter re-checks every request at egress (see lib/browser/guard.ts).
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { SEARCH_HOST, braveConfigured, searchPageUrl } from "../search/brave";
 
 export const FIXTURE_HOST = "fixtures.wma.invalid"; // .invalid never resolves; served by request interception
 export const FIXTURE_ORIGIN = `https://${FIXTURE_HOST}`;
@@ -35,9 +36,10 @@ export function isPrivateIP(ip: string): boolean {
 }
 
 /**
- * Search engine for non-URL address-bar text. Default: Google. Google usually shows its CAPTCHA ("unusual
- * traffic") page to the headless browser first; the user solves it through the forwarded clicks/typing.
- * Override with SEARCH_URL (query appended, URL-encoded); e.g. Wikipedia search needs no CAPTCHA.
+ * Search for non-URL address-bar text. If BRAVE_SEARCH_API_KEY is set (and SEARCH_URL is not), results come
+ * from the Brave Search API and are shown on a page we render (see lib/search/brave.ts) - no CAPTCHA.
+ * Otherwise the query goes to SEARCH_URL (query appended, URL-encoded), default Google, which shows repeated
+ * CAPTCHAs to the headless browser. Google's own search API is closed to new customers (checked 2026-12-04).
  */
 export function searchUrlPrefix(): string {
   const v = process.env.SEARCH_URL;
@@ -56,7 +58,7 @@ export function looksLikeSearch(t: string): boolean {
 export function normalizeUrlInput(raw: string): string {
   const t = (raw ?? "").trim();
   if (!t) return t;
-  if (looksLikeSearch(t)) return searchUrlPrefix() + encodeURIComponent(t);
+  if (looksLikeSearch(t)) return braveConfigured() && !process.env.SEARCH_URL ? searchPageUrl(t) : searchUrlPrefix() + encodeURIComponent(t);
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t) || /^(about|data|javascript|mailto|file):/i.test(t)) return t;
   return "https://" + t;
 }
@@ -76,7 +78,7 @@ export function checkUrlSyntax(raw: string): UrlCheck {
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") return { ok: false, reason: "Only http(s) URLs can be opened" };
   const host = url.hostname.toLowerCase();
-  if (host === FIXTURE_HOST) return { ok: true, url, fixture: true };
+  if (host === FIXTURE_HOST || host === SEARCH_HOST) return { ok: true, url, fixture: true }; // virtual hosts served by us
   const bare = host.replace(/^\[|\]$/g, "");
   if (isIP(bare)) return isPrivateIP(bare) ? { ok: false, reason: "Private-network addresses are blocked" } : { ok: true, url, fixture: false };
   if (!host.includes(".") || /\.(local|localhost|internal|invalid|test|home|lan|corp)$/.test(host) || host === "localhost") {
