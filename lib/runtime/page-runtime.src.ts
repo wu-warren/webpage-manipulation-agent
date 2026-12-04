@@ -48,7 +48,18 @@ const TEXT_CAP = 500;
 
 const PRICE_RE = /(?:[$€£¥]\s?\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s?(?:USD|EUR|GBP|€)\b)/;
 const QTY_RE =
-  /\d+(?:\.\d+)?\s*(?:fl\.?\s?oz|oz|ounces?|lbs?|pounds?|kg|g|grams?|mg|ml|mL|l|L|liters?|litres?|gal|gallons?|qt|quarts?|pt|pints?|ct|count|pcs|pieces|pack|pk|each|rolls|pods|bags|tablets|capsules)\b/i;
+  /\d+(?:\.\d+)?[\s-]*(?:fl\.?\s?oz|oz|ounces?|lbs?|pounds?|kg|g|grams?|mg|ml|mL|l|L|liters?|litres?|gal|gallons?|qt|quarts?|pt|pints?|ct|count|pcs|pieces|pack|pk|each|rolls|pods|bags|tablets|capsules)\b/i;
+// A real amount of product (mass/volume), as opposed to a bare count like "1 Count (Pack of 1)".
+const MEASURE_RE = /\d+(?:\.\d+)?[\s-]*(?:fl\.?\s?oz|oz|ounces?|lbs?|pounds?|kg|g|grams?|mg|ml|l|liters?|litres?|gal|gallons?|qt|quarts?|pt|pints?)\b/i;
+// Nutrition facts, not package sizes: "6g Protein", "24g of 100% Whey Protein Per Serving", "11g Collagen per Scoop".
+const NUTRIENT_AFTER = /^[^,;|·•()]{0,40}?\b(?:protein|fat|sat(?:urated)?|sugars?|carbs?|carbohydrates?|fib(?:er|re)|sodium|caffeine|calories|cholesterol|potassium|bcaas?|collagen|creatine|electrolytes?)\b|^[^,;|·•()]{0,40}?\bper\s+(?:serving|scoop|bar|cup|piece|capsule|tablet|stick|portion)\b/i;
+/** True if the text states a package amount (not just a nutrition fact like "6g Protein"). */
+function statesAmount(t: string): boolean {
+  for (const m of t.matchAll(new RegExp(MEASURE_RE.source, "gi"))) {
+    if (!NUTRIENT_AFTER.test(t.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 60))) return true;
+  }
+  return false;
+}
 const CODE_RE = /\b(?:[A-Z]{2,5}\s?-?\d{1,4}[A-Z]?|\d{1,2}\.\d{2,4}[A-Z]?)\b/;
 const DISTRACTION_TOKENS = new Set([
   "ad", "ads", "advert", "advertisement", "banner", "promo", "promotion", "popup", "modal", "cookie", "cookies",
@@ -533,6 +544,152 @@ function install(key: string): boolean {
   function struck(el: Element): boolean {
     return !!el.closest("del, s, strike, [class*=was], [class*=old-price], [class*=original], [class*=strike], [class*=compare]");
   }
+
+  // ---------- price extraction ----------
+  // A product card usually shows one live price next to look-alikes: a reference price ("Typical: $14.96",
+  // struck through), a unit price ("($0.48/ounce)") and conditional amounts ("FREE delivery on $25 of items",
+  // "Save $5 with coupon"). Big-retailer markup also splits the live price across elements ("$" "15" "." "27")
+  // and keeps the whole value only in visually hidden screen-reader text.
+  const PRICE_FULL_RE = new RegExp(`^(?:${PRICE_RE.source})$`);
+  const REFERENCE_BEFORE = /\b(?:list|typical|was|reg(?:ular)?|msrp|rrp|retail|orig(?:inal)?|compare(?:\s+at)?)\s*(?:price)?\s*:?\s*$/i;
+  // Thresholds, savings and other sellers' offers: "on $25 of items", "Save $5.00 when you buy $20.00 of select
+  // items", "More Buying Choices $33.97 (6 new offers)".
+  const CONDITIONAL_BEFORE = /\b(?:on|over|above|orders?|spend|save|saving|earn|credit|coupon|minimum|buy|choices|offers?\s+from)\s*$/i;
+  const CONDITIONAL_AFTER = /^\s*(?:off\b|of\s+(?:items|eligible|qualifying|select)|or\s+more\b|with\s+(?:coupon|subscribe)|in\s+(?:credit|rewards)|back\b|cash\s?back|\(?\s*\d+\s+(?:new|used)\b)/i;
+  const UNIT_AFTER = /^\s*\)?\s*(?:\/|per\b)/i;
+  type PriceHit = { el: Element; text: string; before: string; after: string; standalone: boolean };
+  function isStruck(el: Element, item: Element): boolean {
+    if (struck(el) || el.closest("[data-a-strike=true]")) return true;
+    for (let cur: Element | null = el; cur && cur !== item.parentElement; cur = cur.parentElement) {
+      if (getComputedStyle(cur).textDecorationLine.includes("line-through")) return true;
+    }
+    return false;
+  }
+  function compact(s: string): string {
+    return s.replace(/\s+/g, "");
+  }
+  /**
+   * Text of a price split across elements. A visually hidden decimal separator is kept ("$" "15" "." "27"
+   * with the "." hidden) because big retailers hide it and show the cents raised; other hidden text is not
+   * (hidden digits could change the value). Raised cents with no separator at all ("$15<sup>27</sup>") get one.
+   */
+  function splitPriceText(el: Element, visible: Text[]): string | null {
+    const vis = new Set<Node>(visible);
+    let out = "";
+    const tw = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let n: Node | null;
+    let lastVisible: Text | null = null;
+    while ((n = tw.nextNode())) {
+      const v = compact(n.nodeValue || "");
+      if (!v) continue;
+      if (vis.has(n)) {
+        out += v;
+        lastVisible = n as Text;
+      } else if (/^[.,]$/.test(v) && !isGenerated(n.parentElement)) out += v;
+    }
+    if (!/[.,]\d{1,2}$/.test(out) && lastVisible && /^\d{2}$/.test(compact(lastVisible.nodeValue || ""))) {
+      const p = lastVisible.parentElement!;
+      const cs = getComputedStyle(p);
+      const prev = visible[visible.indexOf(lastVisible) - 1];
+      const prevSize = prev?.parentElement ? parseFloat(getComputedStyle(prev.parentElement).fontSize) : NaN;
+      const raised = p.tagName === "SUP" || /^(super|top|text-top)$/.test(cs.verticalAlign) || (Number.isFinite(prevSize) && parseFloat(cs.fontSize) < prevSize * 0.8);
+      if (raised) out = out.slice(0, -2) + "." + out.slice(-2);
+    }
+    return out || null;
+  }
+  /** The nearest block-level ancestor of el inside item (the "line" a price sits on); item itself if none. */
+  function closestBlock(el: Element, item: Element): Element {
+    for (let cur: Element | null = el; cur && cur !== item; cur = cur.parentElement) {
+      const d = getComputedStyle(cur).display;
+      if (d === "block" || d === "flex" || d === "grid" || d === "list-item" || d === "table-row") return cur;
+    }
+    return item;
+  }
+  function extractPrice(item: Element): { value: string | null; source: string | null; warning?: string; el?: Element } {
+    // Visible text nodes of the item, concatenated with offsets so a hit's surrounding text can be read
+    // across element boundaries ("$0.48" + "/ounce)" live in different nodes on many sites).
+    const nodes: Text[] = [];
+    const starts: number[] = [];
+    let full = "";
+    const tw = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
+    let n: Node | null;
+    while ((n = tw.nextNode())) {
+      const p = n.parentElement;
+      if (!p || isGenerated(p) || /^(SCRIPT|STYLE|NOSCRIPT)$/.test(p.tagName)) continue;
+      // ignore text hidden by the page (hidden-text injection), unless the whole item is hidden by us
+      if (!isVisible(p) && !item.hasAttribute(HIDDEN_ATTR)) continue;
+      nodes.push(n as Text);
+      starts.push(full.length);
+      full += n.nodeValue || "";
+    }
+    const hits: PriceHit[] = [];
+    const ctx = (from: number, to: number, text: string) => {
+      const before = full.slice(Math.max(0, from - 30), from);
+      // Screen-reader copies repeat the same value right after it ("$0.48$0.48/ounce"): skip the repeat.
+      let after = full.slice(to, to + 40);
+      const c = compact(after);
+      if (c.startsWith(text)) after = c.slice(text.length);
+      return { before, after };
+    };
+    // 1. whole prices inside one text node
+    const globalRe = new RegExp(PRICE_RE.source, "g");
+    nodes.forEach((t, i) => {
+      const v = t.nodeValue || "";
+      for (const m of v.matchAll(globalRe)) {
+        const text = compact(m[0]);
+        const from = starts[i]! + (m.index ?? 0);
+        const p = t.parentElement!;
+        hits.push({ el: p, text, ...ctx(from, from + m[0].length, text), standalone: PRICE_FULL_RE.test(compact(v)) && p.children.length === 0 });
+      }
+    });
+    // 2. prices split across elements: the smallest element whose visible text is exactly one price
+    //    while none of its text nodes holds the whole value
+    const split: { el: Element; first: number; last: number; text: string }[] = [];
+    walk(item, (el) => {
+      const idx: number[] = [];
+      nodes.forEach((t, i) => {
+        if (el.contains(t)) idx.push(i);
+      });
+      if (idx.length < 2) return;
+      if (idx.some((i) => PRICE_RE.test(nodes[i]!.nodeValue || ""))) return;
+      const text = splitPriceText(el, idx.map((i) => nodes[i]!));
+      if (!text || text.length > 24 || !PRICE_FULL_RE.test(text)) return;
+      split.push({ el, first: idx[0]!, last: idx[idx.length - 1]!, text });
+    });
+    for (const s of split) {
+      if (split.some((o) => o !== s && s.el.contains(o.el))) continue; // keep the smallest
+      const last = nodes[s.last]!;
+      hits.push({ el: s.el, text: s.text, ...ctx(starts[s.first]!, starts[s.last]! + (last.nodeValue || "").length, s.text), standalone: true });
+    }
+    const live: PriceHit[] = [];
+    const ignored = { reference: 0, conditional: 0 };
+    for (const h of hits) {
+      if (UNIT_AFTER.test(h.after) || /unit|per-|psu/.test(tokens(h.el).join(" "))) continue; // already a unit price
+      if (isStruck(h.el, item) || REFERENCE_BEFORE.test(h.before)) {
+        ignored.reference++;
+        continue;
+      }
+      if (CONDITIONAL_BEFORE.test(h.before) || CONDITIONAL_AFTER.test(h.after)) {
+        ignored.conditional++;
+        continue;
+      }
+      live.push(h);
+    }
+    const notes = [ignored.reference ? "struck-through price ignored" : "", ignored.conditional ? "conditional amount ignored (e.g. 'on $25 of items')" : ""].filter(Boolean);
+    const note = (extra?: string) => [extra, ...notes].filter(Boolean).join("; ") || undefined;
+    const texts = Array.from(new Set(live.map((h) => h.text)));
+    if (texts.length === 0) return { value: null, source: null, warning: hits.length ? note("no live price found") : undefined };
+    if (texts.length === 1) return { value: texts[0]!, source: shortDesc(live[0]!.el), warning: note(), el: live[0]!.el };
+    const standalone = Array.from(new Set(live.filter((h) => h.standalone).map((h) => h.text)));
+    if (standalone.length === 1) {
+      const h = live.find((x) => x.standalone)!;
+      return { value: standalone[0]!, source: shortDesc(h.el), warning: note("multiple prices; used the price shown on its own"), el: h.el };
+    }
+    const preferred = live.filter((h) => /price|cost|amount/.test(tokens(h.el).join(" ")));
+    const ptexts = Array.from(new Set(preferred.map((h) => h.text)));
+    if (ptexts.length === 1) return { value: ptexts[0]!, source: shortDesc(preferred[0]!.el), warning: note("multiple prices; used element marked as price"), el: preferred[0]!.el };
+    return { value: null, source: null, warning: note(`ambiguous: ${texts.length} different prices (${texts.slice(0, 3).join(", ")})`) };
+  }
   // Hint words match by stem and by a few synonyms, so "meeting time" finds "Meets" and "credits" finds "Units".
   const HINT_SYNONYMS: string[][] = [
     ["time", "meet", "schedul", "when", "hour", "day", "session"],
@@ -578,41 +735,17 @@ function install(key: string): boolean {
       return { value: href, source: shortDesc(a) };
     }
     if (kind === "price") {
-      // Text-node level so "<s>$15.99</s> $13.49" yields the live price only.
-      const hits: { el: Element; text: string; struck: boolean }[] = [];
-      const tw = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
-      let n: Node | null;
-      const globalRe = new RegExp(PRICE_RE.source, "g");
-      while ((n = tw.nextNode())) {
-        const p = n.parentElement;
-        if (!p || isGenerated(p) || /^(SCRIPT|STYLE)$/.test(p.tagName)) continue;
-        // ignore text hidden by the page (hidden-text injection), unless the whole item is hidden by us
-        if (!isVisible(p) && !item.hasAttribute(HIDDEN_ATTR)) continue;
-        const v = n.nodeValue || "";
-        for (const m of v.matchAll(globalRe)) {
-          const after = v.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 12);
-          if (/^\s*(\/|per\b)/i.test(after)) continue; // already a unit price, e.g. "$0.50/oz"
-          if (/unit|per-|psu/.test(tokens(p).join(" "))) continue;
-          hits.push({ el: p, text: m[0].replace(/\s+/g, ""), struck: struck(p) });
-        }
-      }
-      const live = hits.filter((h) => !h.struck);
-      const texts = Array.from(new Set(live.map((h) => h.text)));
-      if (texts.length === 0) return { value: null, source: null, warning: hits.length ? "only struck-through prices found" : undefined };
-      if (texts.length > 1) {
-        const preferred = live.filter((h) => /price|cost|amount/.test(tokens(h.el).join(" ")));
-        const ptexts = Array.from(new Set(preferred.map((h) => h.text)));
-        if (ptexts.length === 1) return { value: ptexts[0]!, source: shortDesc(preferred[0]!.el), warning: "multiple prices; used element marked as price" };
-        return { value: null, source: null, warning: `ambiguous: ${texts.length} different prices (${texts.slice(0, 3).join(", ")})` };
-      }
-      const strikeNote = hits.length > live.length ? "struck-through price ignored" : undefined;
-      return { value: texts[0]!, source: shortDesc(live[0]!.el), warning: strikeNote };
+      const { el: _el, ...r } = extractPrice(item);
+      return r;
     }
     if (kind === "quantity") {
       const prefer = /size|weight|qty|quantity|volume|amount|unit|count|pack/;
       const cands = smallestMatching(item, QTY_RE, prefer, null).filter((e) => !PRICE_RE.test(sourceText(e)) || !/\/|per/i.test(sourceText(e)));
       const shown = cands.filter((e) => isVisible(e) || item.hasAttribute(HIDDEN_ATTR));
-      const preferred = shown.find((e) => prefer.test(tokens(e).join(" "))) || shown[0];
+      // Prefer text that states an amount (oz, g, ml...) over bare counts such as "1 Count (Pack of 1)".
+      const measured = shown.filter((e) => statesAmount(sourceText(e)));
+      const pool = measured.length ? measured : shown;
+      const preferred = pool.find((e) => prefer.test(tokens(e).join(" "))) || pool[0];
       if (!preferred) return { value: null, source: null };
       return { value: clean(sourceText(preferred), 120), source: shortDesc(preferred) };
     }
@@ -996,14 +1129,22 @@ function install(key: string): boolean {
       const step = newStep(a.txId, "add_labels");
       withMutation(() => {
         for (const { el, text } of items) {
+          // A new unit-price comparison replaces earlier computed unit-price labels on the same item (e.g. per oz,
+          // then "per 100g instead"), journaled so undo brings the old ones back.
+          if (a.nearPrice === true) el.querySelectorAll(`[${GEN_ATTR}=label][data-wma-kind=unit-price]`).forEach((old) => removeNode(step, old));
           const span = document.createElement("span");
           span.setAttribute(GEN_ATTR, "label");
+          if (a.nearPrice === true) span.setAttribute("data-wma-kind", "unit-price");
           span.setAttribute("data-wma-step", step.id);
           span.textContent = text;
           span.setAttribute("title", "Added by webpage agent (computed, not from the site)");
           span.style.cssText = "display:inline-block;margin:4px 0;padding:2px 6px;border-radius:4px;background:#1f3a8a;color:#fff;font:600 12px/1.4 system-ui,sans-serif;";
           const tag = el.tagName;
-          if (tag === "TR") {
+          // Computed unit prices go right after the live price (block-level line), not at the end of a tall card.
+          const priceEl = a.nearPrice === true && tag !== "TR" ? extractPrice(el).el : undefined;
+          const priceLine = priceEl && priceEl !== el && el.contains(priceEl) ? closestBlock(priceEl, el) : null;
+          if (priceLine) insert(step, span, priceLine, priceLine === el ? "beforeend" : "afterend");
+          else if (tag === "TR") {
             const cell = el.lastElementChild || el;
             insert(step, span, cell, "beforeend");
           } else if (/^(IMG|BR|HR|TABLE|TBODY|THEAD|UL|OL|DL)$/.test(tag)) insert(step, span, el, "afterend");

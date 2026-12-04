@@ -46,26 +46,50 @@ const UNITS: [RegExp, UnitDef][] = [
 ];
 const UNIT_ALT = "fl\\.?\\s?oz|fluid\\s?ounces?|oz|ounces?|lbs?|pounds?|kg|kilograms?|g|grams?|mg|milligrams?|ml|millilit(?:er|re)s?|l|lit(?:er|re)s?|gal|gallons?|qt|quarts?|pt|pints?|ct|count|pcs|pieces?|each|ea|units?|rolls?|pods?|bags?|tablets?|capsules?";
 const NUM = "(\\d+(?:\\.\\d+)?)";
+// Nutrition facts, not package sizes: "6g Protein", "24g of 100% Whey Protein Per Serving", "11g Collagen per Scoop".
+const NUTRIENT_AFTER = /^[^,;|·•()]{0,40}?\b(?:protein|fat|sat(?:urated)?|sugars?|carbs?|carbohydrates?|fib(?:er|re)|sodium|caffeine|calories|cholesterol|potassium|bcaas?|collagen|creatine|electrolytes?)\b|^[^,;|·•()]{0,40}?\bper\s+(?:serving|scoop|bar|cup|piece|capsule|tablet|stick|portion)\b/i;
 
 function unitDef(u: string): UnitDef | null {
   for (const [re, d] of UNITS) if (re.test(u.trim())) return d;
   return null;
 }
 
-/** Parse a displayed quantity (e.g. "12 oz", "2 x 250 ml", "6-pack 12 fl oz", "42 ct"). */
+/**
+ * Parse a displayed quantity (e.g. "12 oz", "2 x 250 ml", "6-pack 12 fl oz", "42 ct", "36-Ounce",
+ * "3 bags, 12 oz each", "12 Bricks (10 Oz. Each)", "36 oz total").
+ */
 export function parseQuantity(text: string | null | undefined): ParsedQty | ParseFail {
   if (!text) return { ok: false, reason: "missing quantity" };
   const t = text.replace(/\s+/g, " ").replace(/×/g, "x").trim();
   if (new RegExp(`\\d\\s*(?:-|–|to)\\s*\\d+(?:\\.\\d+)?\\s*(?:${UNIT_ALT})\\b`, "i").test(t)) return { ok: false, reason: "quantity range is ambiguous" };
+  // Separator between number and unit: space, hyphen ("36-Ounce") or nothing ("12oz").
+  const SEP = "[\\s-]*";
+  // An explicitly stated total wins: "(36 oz total)", "64 Total Oz", "total 2 lb".
+  let m =
+    t.match(new RegExp(`${NUM}${SEP}(${UNIT_ALT})\\.?\\s+total\\b`, "i")) ??
+    t.match(new RegExp(`${NUM}\\s+total\\s+(${UNIT_ALT})\\b`, "i")) ??
+    t.match(new RegExp(`\\btotal(?:\\s+of)?:?\\s+${NUM}${SEP}(${UNIT_ALT})\\b`, "i"));
+  if (m && unitDef(m[2]!)?.dim !== "count") return finish(t, 1, Number(m[1]), m[2]!);
+  // "N <things>, M oz each" / "N Bricks (M Oz. Each)"
+  m = t.match(new RegExp(`\\b(\\d+)\\s+[a-z]+(?:\\s+[a-z]+)?\\s*[,(]\\s*${NUM}${SEP}(${UNIT_ALT})\\.?\\s*each\\b`, "i"));
+  if (m && unitDef(m[3]!)?.dim !== "count") return finish(t, Number(m[1]), Number(m[2]), m[3]!);
   // multipack: "2 x 28 oz" / "28 oz x 2"
-  let m = t.match(new RegExp(`\\b(\\d+)\\s*x\\s*${NUM}\\s*(${UNIT_ALT})\\b`, "i"));
+  m = t.match(new RegExp(`\\b(\\d+)\\s*x\\s*${NUM}${SEP}(${UNIT_ALT})\\b`, "i"));
   let mult = 1, amount: number, unit: string;
   if (m) { mult = Number(m[1]); amount = Number(m[2]); unit = m[3]!; }
-  else if ((m = t.match(new RegExp(`${NUM}\\s*(${UNIT_ALT})\\s*x\\s*(\\d+)\\b`, "i")))) { amount = Number(m[1]); unit = m[2]!; mult = Number(m[3]); }
+  else if ((m = t.match(new RegExp(`${NUM}${SEP}(${UNIT_ALT})\\s*x\\s*(\\d+)\\b`, "i")))) { amount = Number(m[1]); unit = m[2]!; mult = Number(m[3]); }
   else {
     const pack = t.match(/\b(\d+)[\s-]?(?:pack|pk)\b|\bpack of (\d+)\b/i);
-    const all = Array.from(t.matchAll(new RegExp(`${NUM}\\s*(${UNIT_ALT})\\b`, "gi")));
-    const measures = all.filter((x) => unitDef(x[2]!)?.dim !== "count" || !pack);
+    // Nutrition facts are not package sizes: "6g Protein", "140 mg sodium".
+    const all = Array.from(t.matchAll(new RegExp(`${NUM}${SEP}(${UNIT_ALT})\\b`, "gi"))).filter(
+      (x) => !NUTRIENT_AFTER.test(t.slice((x.index ?? 0) + x[0].length, (x.index ?? 0) + x[0].length + 60)),
+    );
+    // "1 bag, 28 oz": a count of one next to a real measure says nothing about the amount.
+    const hasMeasure = all.some((x) => unitDef(x[2]!)?.dim !== "count");
+    const counts = all.filter((x) => unitDef(x[2]!)?.dim === "count");
+    // "60 Count (Pack of 1)" / "12 Count (Pack of 6)": the count per pack times the number of packs.
+    if (pack && !hasMeasure && counts.length === 1) return finish(t, Number(pack[1] || pack[2]), Number(counts[0]![1]), counts[0]![2]!);
+    const measures = all.filter((x) => unitDef(x[2]!)?.dim !== "count" || (!pack && !(hasMeasure && Number(x[1]) === 1)));
     if (measures.length === 0) {
       if (pack) return finish(t, 1, Number(pack[1] || pack[2]), "ct");
       return { ok: false, reason: "no recognizable quantity" };

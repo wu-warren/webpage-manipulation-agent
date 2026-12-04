@@ -43,6 +43,29 @@ describe("parseQuantity", () => {
     const q = parseQuantity("42 ct");
     expect(q.ok && q.dimension).toBe("count");
   });
+  it("reads marketplace size spellings", () => {
+    const oz = (t: string) => {
+      const q = parseQuantity(t);
+      return q.ok ? Math.round((q.amount / 28.349523125) * 100) / 100 : q.reason;
+    };
+    expect(oz("Espresso Ground Coffee, Dark Roast, 36-Ounce Canister")).toBe(36);
+    expect(oz("3 bags, 12 oz each (36 oz total)")).toBe(36);
+    expect(oz("Ground, 64 Total Oz")).toBe(64);
+    expect(oz("smooth roasted beans; dark roast blend; 3 bags, 12 oz each")).toBe(36);
+    expect(oz("Espresso Ground Coffee, 12 Bricks (10 Oz. Each)")).toBe(120);
+    expect(oz("Medium Roast Breakfast Blend; 1 bag, 28 oz")).toBe(28);
+    expect(oz("10.5 Ounce (Pack of 6)")).toBe(63);
+    const c = parseQuantity("60 Count (Pack of 1)");
+    expect(c.ok && c.dimension === "count" && c.amount).toBe(60);
+    const c6 = parseQuantity("12 Count (Pack of 6)");
+    expect(c6.ok && c6.amount).toBe(72);
+  });
+  it("ignores nutrition facts that look like sizes", () => {
+    const q = parseQuantity("Gold Whey Protein, 24g of 100% Whey Protein Per Serving, 5 Pound");
+    expect(q.ok && Math.round(q.amount)).toBe(Math.round(5 * 453.59237));
+    expect(parseQuantity("6g Protein, Low Sodium").ok).toBe(false);
+    expect(parseQuantity("11g Grass-Fed Collagen per Scoop").ok).toBe(false);
+  });
   it("rejects ranges, conflicts and zero", () => {
     expect(parseQuantity("8-12 oz").ok).toBe(false);
     expect(parseQuantity("0 oz").ok).toBe(false);

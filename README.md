@@ -306,6 +306,10 @@ Real-page probe (read-only tools plus one reversible style edit and undo): `npx 
 
 Dev helpers: `npx tsx scripts/debug-run.ts dev/grocery-a.html "Add unit prices per oz" [--mock]` and `npx tsx scripts/debug-tools.ts heldout/shop-oz.html`.
 
+Real-site agent run (same recipe hints and limits as the app; prints the tool trace and saves before/after screenshots): `npx tsx scripts/run-real.ts "https://www.amazon.com/s?k=ground+coffee" "Show the price per ounce and sort best value first" --out /tmp/run [--scroll] [--motion]`.
+
+Unit-price cross-check against the retailer's own per-unit figures: `npx tsx scripts/crosscheck-unit-prices.ts "https://www.amazon.com/s?k=ground+coffee" oz`.
+
 ## Configuration (`.env`, server-only)
 
 `.env` is git-ignored. Never commit it, and never use `NEXT_PUBLIC_` variables for these. Missing required variables produce errors that name the variable but never its value.
