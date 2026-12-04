@@ -62,3 +62,31 @@ describe("marketplace price and size extraction (dev/marketplace-cards.html)", (
       expect(labels[1]).toMatch(/\$0\.47\d*\/oz/); // 15.27 / 32 oz
     }));
 });
+
+describe("recomputing unit prices in another unit (dev/marketplace-cards.html)", () => {
+  const adapter = new LocalAdapter();
+  let handle = "";
+  beforeAll(async () => {
+    handle = (await adapter.open(`${FIXTURE_ORIGIN}/dev/marketplace-cards.html`)).handle;
+  });
+  afterAll(() => adapter.close(handle));
+
+  it("per 100g replaces the per-oz labels, and undo brings them back", () =>
+    adapter.withPage(handle, async (page) => {
+      const ex = new ToolExecutor(page, KEY, newRunState("tx_r1"));
+      const g: any = await ex.execute("find_repeated_groups", {});
+      const groupRef = g.data.groups.find((x: any) => x.itemCount === 8).groupRef;
+      const labels = () => page.$$eval("[data-wma-generated=label]", (els) => els.map((e) => e.textContent ?? ""));
+      expect((await ex.execute("compare_unit_prices", { groupRef, targetUnit: "oz", sort: true })).ok).toBe(true);
+      expect((await labels()).filter((t) => t.includes("/oz"))).toHaveLength(7);
+      const r: any = await ex.execute("compare_unit_prices", { groupRef, targetUnit: "100g", sort: true });
+      expect(r.ok).toBe(true);
+      const now = await labels();
+      expect(now).toHaveLength(8);
+      expect(now.filter((t) => t.includes("/oz"))).toHaveLength(0);
+      expect(now.filter((t) => t.includes("/100 g"))).toHaveLength(7);
+      expect((await ex.execute("undo_last_step", { reason: "test" })).ok).toBe(true); // reorder
+      expect((await ex.execute("undo_last_step", { reason: "test" })).ok).toBe(true); // labels
+      expect((await labels()).filter((t) => t.includes("/oz"))).toHaveLength(7);
+    }));
+});

@@ -1019,8 +1019,12 @@ function install(key: string): boolean {
       const step = newStep(a.txId, "add_labels");
       withMutation(() => {
         for (const { el, text } of items) {
+          // A new unit-price comparison replaces earlier computed unit-price labels on the same item (e.g. per oz,
+          // then "per 100g instead"), journaled so undo brings the old ones back.
+          if (a.nearPrice === true) el.querySelectorAll(`[${GEN_ATTR}=label][data-wma-kind=unit-price]`).forEach((old) => removeNode(step, old));
           const span = document.createElement("span");
           span.setAttribute(GEN_ATTR, "label");
+          if (a.nearPrice === true) span.setAttribute("data-wma-kind", "unit-price");
           span.setAttribute("data-wma-step", step.id);
           span.textContent = text;
           span.setAttribute("title", "Added by webpage agent (computed, not from the site)");
