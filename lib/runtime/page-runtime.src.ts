@@ -714,6 +714,8 @@ function install(key: string): boolean {
     "[class~='ad']", "[class~='ads']", "[class~='advert']", "[class~='advertisement']", "[class~='ad-slot']", "[class~='ad-unit']",
     "[class*='ad-container' i]", "[class*='ad-wrapper' i]", "[class*='adslot' i]", "[class*='ad_slot' i]", "[class*='adunit' i]",
     "[id*='ad-slot' i]", "[id*='ad-container' i]", "[id*='adslot' i]", "[class*='sponsored-content' i]", "[class*='dfp-' i]",
+    "[id$='-ad' i]", "[id^='ad-' i]", "[id*='-ad-' i]", "[data-gpt-wrapper]", "[class*='gpt-ad' i]", "[class*='gpt-slot' i]",
+    "[class*='ad-banner' i]", "[class*='adbanner' i]",
   ];
   const AD_SIZES: [number, number][] = [[300, 250], [728, 90], [320, 50], [320, 100], [160, 600], [300, 600], [970, 250], [970, 90], [336, 280], [468, 60], [250, 250]];
   const BLOCK_ATTR = "data-wma-blocked";
@@ -757,6 +759,40 @@ function install(key: string): boolean {
     if (named) return "fixed:" + tk.filter((t) => DISTRACTION_TOKENS.has(t)).slice(0, 2).join(",");
     if (hasCloseControl(el) || el.querySelector("iframe")) return "fixed popup";
     return null;
+  }
+  /** After ads are hidden, the boxes that held them often stay behind as empty grey placeholders.
+   *  Walk up from each hidden ad and mark ancestors that now show nothing (no text except an
+   *  "Advertisement" label, no visible media). Never touches content, header or navigation. */
+  function collapseAdWrappers(mark: (el: Element) => void): number {
+    let n = 0;
+    const starts = new Set<Element>();
+    for (const sel of [...AD_SELECTORS, `[${BLOCK_ATTR}]`]) {
+      try {
+        document.querySelectorAll(sel).forEach((el) => starts.add(el));
+      } catch {
+        /* selector unsupported in this browser */
+      }
+    }
+    const LABEL = /^(advertisement|advertisements|ad|ads|sponsored|story continues below( advertisement)?|continue reading below( advertisement)?)$/i;
+    for (const start of starts) {
+      let p = start.parentElement;
+      for (let depth = 0; p && depth < 4; depth++, p = p.parentElement) {
+        if (p === document.body || p === document.documentElement || p.hasAttribute(BLOCK_ATTR) || isGenerated(p)) break;
+        if (isChrome(p) || protection(p)?.level === "hard" || p.matches("main, article, [role=main]")) break;
+        const text = ((p as HTMLElement).innerText || "").replace(/\s+/g, " ").trim();
+        if (text && !LABEL.test(text)) break;
+        const media = Array.from(p.querySelectorAll("img, video, picture, canvas, svg")).some((m) => {
+          const r = m.getBoundingClientRect();
+          return r.width > 20 && r.height > 20 && isVisible(m);
+        });
+        if (media) break;
+        const r = p.getBoundingClientRect();
+        if (r.height < 1) continue; // already collapsed; keep looking upward
+        mark(p);
+        n++;
+      }
+    }
+    return n;
   }
   function sweepPopups(onHit: (el: Element, why: string) => void, limit = 200): number {
     let n = 0;
@@ -1226,6 +1262,7 @@ function install(key: string): boolean {
           if (blocked.length < 40) blocked.push({ ...describe(el, 80), why });
           setAttr(step, el, BLOCK_ATTR, "1");
         });
+        collapseAdWrappers((el) => setAttr(step, el, BLOCK_ATTR, "1"));
         // keep blocking popups that appear later (timers, scroll triggers). Late hits use the same
         // attribute but are not journaled individually: undoing this step removes the stylesheet,
         // which un-hides them, and the observer stops once the stylesheet is gone.
@@ -1243,7 +1280,10 @@ function install(key: string): boolean {
             setTimeout(() => {
               pending = false;
               if (!st.isConnected) return;
-              withMutation(() => sweepPopups((el) => el.setAttribute(BLOCK_ATTR, "late")));
+              withMutation(() => {
+                sweepPopups((el) => el.setAttribute(BLOCK_ATTR, "late"));
+                collapseAdWrappers((el) => el.setAttribute(BLOCK_ATTR, "late"));
+              });
             }, 250);
           });
           adObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "open"] });

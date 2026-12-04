@@ -28,7 +28,7 @@ describe("block_ads (dev/popups.html)", () => {
       const r: any = await ex.execute("block_ads", {});
       expect(r.ok).toBe(true);
 
-      for (const sel of ["ins.adsbygoogle", ".ad-slot iframe", ".cookie-bar", ".modal-backdrop", ".newsletter"]) expect(await visible(page, sel), sel).toBe(false);
+      for (const sel of ["ins.adsbygoogle", ".placeholder-box", ".ad-slot iframe", ".cookie-bar", ".modal-backdrop", ".newsletter"]) expect(await visible(page, sel), sel).toBe(false);
       for (const sel of ["article h1", "article p", "header.site", "header.site nav"]) expect(await visible(page, sel), sel).toBe(true);
       expect(await page.evaluate(() => getComputedStyle(document.body).overflow)).not.toBe("hidden");
 
@@ -39,6 +39,6 @@ describe("block_ads (dev/popups.html)", () => {
 
       const u: any = await ex.execute("undo_last_step", { reason: "test" });
       expect(u.ok).toBe(true);
-      for (const sel of [".cookie-bar", ".newsletter", ".exit-intent", "ins.adsbygoogle"]) expect(await visible(page, sel), `${sel} after undo`).toBe(true);
+      for (const sel of [".cookie-bar", ".newsletter", ".exit-intent", "ins.adsbygoogle", ".placeholder-box"]) expect(await visible(page, sel), `${sel} after undo`).toBe(true);
     }));
 });
