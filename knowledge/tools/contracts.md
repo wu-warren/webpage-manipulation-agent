@@ -16,6 +16,8 @@ Invariants enforced in code:
 * `hide_elements` is all-or-nothing with hard protection for main content and >50% of page text; soft protection (nav, h1, form areas outside overlays) needs `userExplicitlyRequested`.
 * Extraction ignores page-hidden text and struck-through prices; ambiguous multiple prices yield null with a warning.
 
+`translate_page`: the runtime collects visible text nodes into a collection (only the latest is kept; ids from an older collection or document are refused as `stale_collection`). The executor translates them through a `Translator` (`lib/tools/translate.ts`; the run's ModelProvider with no tools, keyed JSON in and out, page strings framed as untrusted data). Before writing, each segment must keep the exact multiset of digit runs (separators may localize, digits may not change) and stay ≤ 3× + 50 chars; batches whose reply is unparseable, miscounted or slid by a slot (≥ 2 outputs equal other inputs) are retried once, then left untranslated and reported. Writes are `text` patches plus a `lang` attribute patch; verification re-reads every written node and the scope's link targets.
+
 Decisions: inline `!important` style for hiding (beats site CSS) rather than an injected class; reorder moves original nodes into the original item slots so non-item siblings keep their positions.
 
 See [unit-price comparison](../playbooks/unit-price.md) and [threat model](../security/threat-model.md).
