@@ -321,8 +321,8 @@ export default function Home() {
   return (
     <>
       <header className="bar">
-        <div className="wordmark" aria-label="Webpage Agent">
-          <span className="light">Webpage</span> <span className="bold">Agent</span>
+        <div className="wordmark" aria-label="Remix">
+          <span className="light">Re</span><span className="bold">mix</span>
         </div>
         <form
           className="address"

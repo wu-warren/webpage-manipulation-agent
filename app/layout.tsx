@@ -6,7 +6,7 @@ import "./globals.css";
 const workSans = Work_Sans({ subsets: ["latin"], weight: ["300", "400", "500", "600", "700"], variable: "--font-work", display: "swap" });
 
 export const metadata: Metadata = {
-  title: "Webpage Manipulation Agent",
+  title: "Remix — reshape any webpage",
   description: "Reshape any approved public webpage with plain-English instructions — verified, reversible, private to you.",
 };
 
