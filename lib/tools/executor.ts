@@ -254,7 +254,7 @@ export class ToolExecutor {
           checks = [];
         }
         const baseline = await this.snapshotFps(items.map((i) => i.ref));
-        const r = await this.rt<{ stepId: string }>("add_labels", { items, txId: tx });
+        const r = await this.rt<{ stepId: string }>("add_labels", { items, txId: tx, nearPrice: "calcId" in a });
         if (!r.ok) return r;
         return this.autoVerify(name, r.data.stepId, `added ${items.length} label(s)`, checks);
       }

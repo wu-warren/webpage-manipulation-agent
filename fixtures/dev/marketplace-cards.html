@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MegaMart search results: ground coffee</title>
+<style>
+  body { font: 14px/1.4 Arial, sans-serif; margin: 0; color: #111; }
+  main { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; padding: 12px; }
+  .result { border: 1px solid #ddd; padding: 8px; }
+  .result h2 { font-size: 15px; margin: 0 0 6px; }
+  .pill { display: inline-block; background: #eee; padding: 1px 4px; margin: 2px 0; }
+  .price-whole { font-size: 24px; }
+  .price-symbol, .price-fraction { font-size: 12px; vertical-align: top; }
+  .price-decimal { display: none; } /* hidden separator; cents shown raised */
+  .sr-hidden { position: absolute; visibility: hidden; } /* screen-reader copy the browser reports as not visible */
+  .sr-clip { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); } /* visually hidden, still "visible" */
+  .ref-price span[aria-hidden] { text-decoration: line-through; }
+</style>
+</head>
+<body>
+<!-- Patterns seen on a large US marketplace (2026-12-04): split live price with hidden decimal and a
+     screen-reader copy, unit price next to it, reference/struck price, delivery thresholds, coupons,
+     other sellers' offers, sizes in many spellings, nutrition facts that look like sizes. -->
+<main>
+  <div class="result" data-testid="r1">
+    <h2>Colombia Ground Coffee, Medium Roast, 32 Oz</h2>
+    <span class="pill">2 Pound (Pack of 1)</span>
+    <div><span class="price"><span class="sr-hidden">$15.27</span><span aria-hidden="true"><span class="price-symbol">$</span><span class="price-whole">15<span class="price-decimal">.</span></span><span class="price-fraction">27</span></span></span>
+      (<span class="price"><span class="sr-hidden">$0.48</span><span aria-hidden="true">$0.48</span></span>/ounce)</div>
+    <div>FREE delivery Wed, Dec 9 on $25 of items shipped by MegaMart</div>
+  </div>
+
+  <div class="result" data-testid="r2">
+    <h2>Classic Roast Ground Coffee, 25.9 Oz. Canister</h2>
+    <div><span class="price"><span class="sr-clip">$12.50</span><span aria-hidden="true"><span class="price-symbol">$</span><span class="price-whole">12<span class="price-decimal">.</span></span><span class="price-fraction">50</span></span></span>
+      (<span class="price"><span class="sr-clip">$0.48</span><span aria-hidden="true">$0.48</span></span>/ounce)</div>
+    <div class="ref-price">Typical: <span class="price" data-a-strike="true"><span class="sr-clip">$14.96</span><span aria-hidden="true">$14.96</span></span></div>
+  </div>
+
+  <div class="result" data-testid="r3">
+    <h2>Espresso Ground Coffee, Dark Roast, 36-Ounce Canister</h2>
+    <div><span class="price"><span class="price-symbol">$</span><span class="price-whole">22</span><sup class="price-fraction">97</sup></span></div>
+    <div>Save $5.00 when you buy $20.00 of select items</div>
+  </div>
+
+  <div class="result" data-testid="r4">
+    <h2>Espresso Ground Coffee, Dark Roast, 12 Bricks (10 Oz. Each)</h2>
+    <div><span class="price"><span class="sr-hidden">$47.25</span><span aria-hidden="true"><span class="price-symbol">$</span><span class="price-whole">47<span class="price-decimal">.</span></span><span class="price-fraction">25</span></span></span></div>
+    <div>More Buying Choices <span>$33.97</span>(6 new offers)</div>
+  </div>
+
+  <div class="result" data-testid="r5">
+    <h2>Medium Roast Variety Pack, 3 Bags</h2>
+    <ul class="features"><li>100% Arabica ground coffee; Medium Roast variety pack; 3 bags, 12 oz each (36 oz total)</li></ul>
+    <div><span class="price">$23.30</span></div>
+  </div>
+
+  <div class="result" data-testid="r6">
+    <h2>Super Crema Whole Bean Coffee, 2.2 lb Bag</h2>
+    <span class="pill size">1 Count (Pack of 1)</span>
+    <div><span class="price">$26.99</span></div>
+    <div>Get it with a $10.00 coupon off your first order</div>
+  </div>
+
+  <div class="result" data-testid="r7">
+    <h2>Gold Whey Protein Powder, Double Rich Chocolate, 5 Pound</h2>
+    <ul class="features"><li>24g of 100% Whey Protein Per Serving, with BCAAs</li></ul>
+    <div><span class="price">$62.94</span></div>
+  </div>
+
+  <div class="result" data-testid="r8">
+    <h2>Laundry Detergent Pods, Original Scent</h2>
+    <span class="pill">60 Count (Pack of 1)</span>
+    <div><span class="price">$15.94</span></div>
+  </div>
+</main>
+</body>
+</html>
